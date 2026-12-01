@@ -126,7 +126,7 @@ def test_gps_imu_stat():
     g = L.gps_to_dash(f)
     assert abs(g['lat'] - 45.9111111) < 1e-9 and abs(g['lon'] + 111.0444444) < 1e-9
     _, f = L.parse_line(GOLDEN_FROM_LOGGER['imu'])
-    assert L.imu_to_dash(f) == {'accel_x': -0.25, 'accel_y': 1.2, 'accel_z': 1.003}
+    assert L.imu_to_dash(f) == {'accel_x': -1.2, 'accel_y': -0.25, 'accel_z': 1.003}  # x fwd, y left -> lat, lon
     _, f = L.parse_line(GOLDEN_FROM_LOGGER['stat'])
     s = L.decode_stat(f)
     assert s['state'] == 2 and s['session'] == 7 and s['gps_sats'] == 11

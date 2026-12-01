@@ -8,7 +8,7 @@ commands back on the same port:
 
 Logger -> Pi (rates from firmware/App/pi_link.c):
     $DATA  20 Hz   tick_ms, 12 decoded CAN signals, GPS speed (see DATA_FIELDS)
-    $IMU   25 Hz   accel x, y, z in mg
+    $IMU   25 Hz   accel at the CG, x fwd / y left / z up, in mg
     $IO    10 Hz   dio, aio1-4 (raw ADC), steering pot (raw), encoder count
     $GPS    5 Hz   lat, lon in 1e-7 degrees
     $STAT   1 Hz   logger health (see STAT_FIELDS)
@@ -201,8 +201,11 @@ def imu_to_dash(fields):
     vals = [_num(f) for f in fields[:3]]
     if any(v is None for v in vals):
         return {}
-    return {'accel_x': vals[0] / 1000.0, 'accel_y': vals[1] / 1000.0,
-            'accel_z': vals[2] / 1000.0}
+    # $IMU is at the CG in the vehicle frame (x forward, y left, z up). The dash keys are
+    # accel_x = lateral (+ right turn), accel_y = longitudinal (+ accelerating), accel_z = vertical.
+    ax, ay, az = vals
+    return {'accel_x': -ay / 1000.0, 'accel_y': ax / 1000.0,
+            'accel_z': az / 1000.0}
 
 
 def decode_stat(fields):
