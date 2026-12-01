@@ -113,6 +113,18 @@ DEFAULT_CONFIG = {
         'upload_target': '',       # future: AWS bucket / rsync host for log upload
     },
 
+    # ── GPS page map (race_dash_map.py) ──────────────────────
+    # Hybrid map under the GPS trail: satellite imagery + streets + labels, free sources.
+    # Tiles are cached on disk; seed a track on Wi-Fi with
+    #   python race_dash_map.py --lat <lat> --lon <lon> --radius 1500
+    'map': {
+        'enabled': True,
+        'imagery': 'usgs',         # 'usgs' (public domain, US) or 'esri' (global, sharper)
+        'online': True,            # False = cached tiles only, never touch the network
+        'cache_dir': 'map_tiles',  # relative to this folder
+        'max_zoom': 18,
+    },
+
     # ── Enabled Screens ──────────────────────────────────────
     # List of screen IDs to show in swipe rotation.
     # Available: lap_timer, main_gauge, drag, strip, gps, diagnostics, warnings
@@ -312,6 +324,11 @@ SETTINGS_PAGES = {
         ('data',     'protocol',    'Data Protocol',   'choice', 0, 0, 0),
         ('data',     'uart_baud',   'UART Baud Rate',  'choice', 0, 0, 0),
     ],
+    'Map': [
+        ('map',      'enabled',     'GPS Map',         'bool', 0, 0, 0),
+        ('map',      'imagery',     'Imagery',         'choice', 0, 0, 0),
+        ('map',      'online',      'Download Tiles',  'bool', 0, 0, 0),
+    ],
     'Driver': [
         # Shown on dash and tagged in log files
         ('driver',   'name',        'Driver Name',     'choice', 0, 0, 0),
@@ -326,6 +343,7 @@ SETTING_CHOICES = {
     ('units', 'pressure'):    ['psi', 'bar'],
     ('data', 'uart_baud'):    [9600, 57600, 115200, 230400, 460800, 921600],
     ('data', 'protocol'):     ['daq_v2', 'csv'],
+    ('map', 'imagery'):       ['usgs', 'esri'],
     ('driver', 'name'):       ['Default', 'Driver 1', 'Driver 2', 'Driver 3'],
     ('driver', 'event'):      ['Endurance', 'Autocross', 'Skidpad', 'Acceleration', 'Practice'],
 }

@@ -24,6 +24,7 @@ from race_dash_config import (config, SETTINGS_PAGES, SETTING_CHOICES,
 from race_dash_updater import Updater
 from race_dash_transfer import TransferManager
 from race_dash_logger import make_data_thread, stat_summary, stat_problems
+from race_dash_map import TileCache, world_px, TILE
 from race_dash_input import ACTION_EVENT, KEY_HELP, key_action, open_knob, post
 
 
@@ -554,6 +555,8 @@ class GPSScreen:
         self.flash_counter = 0
         self.last_lat = 0.0
         self.last_lon = 0.0
+        self.tiles = None                 # TileCache, made on first draw (needs config)
+        self._shade = None
 
     def update(self, data):
         """Record GPS trail. Called every frame regardless of active screen."""
@@ -566,6 +569,141 @@ class GPSScreen:
                 self.trail.append((lat, lon))
                 self.last_lat = lat
                 self.last_lon = lon
+
+    def _tile_cache(self):
+        """The map tile cache per config['map'], or None with the map turned off."""
+        mc = config.get('map')
+        if not mc.get('enabled', True):
+            return None
+        imagery = mc.get('imagery', 'usgs')
+        online = bool(mc.get('online', True))
+        if self.tiles is None:
+            root = mc.get('cache_dir') or 'map_tiles'
+            if not os.path.isabs(root):
+                root = os.path.join(os.path.dirname(os.path.abspath(__file__)), root)
+            self.tiles = TileCache(root, imagery, online)
+        else:
+            self.tiles.configure(imagery, online)
+        return self.tiles
+
+    def _draw_map(self, surface, fonts, lat, lon, rect):
+        """Map panel: hybrid satellite/streets tiles (when on), GPS trail, start and car markers.
+
+        Everything is drawn in Web Mercator so the trail sits on the tiles. With tiles the zoom
+        is a whole number (tiles are never rescaled per frame); without, it fits the trail."""
+        map_x, map_y, map_w, map_h = rect
+        pad = 20
+        draw_w = max(1, map_w - pad * 2)
+        draw_h = max(1, map_h - pad * 2)
+        tiles = self._tile_cache()
+        max_zoom = int(config.get('map', 'max_zoom') or 18)
+        has_fix = lat != 0.0 and lon != 0.0
+        trail_list = list(self.trail)
+
+        if len(trail_list) >= 2:
+            pts = trail_list + ([self.start_pos] if self.start_pos is not None else [])
+            wp = [world_px(la, lo, 0) for la, lo in pts]
+            xs = [p[0] for p in wp]
+            ys = [p[1] for p in wp]
+            ext_x = max(max(xs) - min(xs), 1e-12)
+            ext_y = max(max(ys) - min(ys), 1e-12)
+            c_x, c_y = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+            zoom = min(math.log2(min(draw_w / (ext_x * 1.2), draw_h / (ext_y * 1.2))), max_zoom)
+            if tiles is not None:
+                zoom = math.floor(zoom)
+            zoom = max(zoom, 2)
+        elif has_fix and tiles is not None:
+            c_x, c_y = world_px(lat, lon, 0)
+            zoom = min(16, max_zoom)
+        else:
+            msg = "WAITING FOR GPS..." if not has_fix else "BUILDING TRAIL..."
+            draw_text(surface, fonts, msg, map_x + map_w // 2, map_y + map_h // 2,
+                      size=16, color=config.color('text_dim'), anchor='center')
+            return
+
+        scale = 2.0 ** zoom
+        mid_x = map_x + map_w / 2
+        mid_y = map_y + map_h / 2
+        org_x = c_x * scale - mid_x          # world px at screen x = 0
+        org_y = c_y * scale - mid_y
+
+        def geo_to_px(la, lo):
+            wx, wy = world_px(la, lo, zoom)
+            return int(wx - org_x), int(wy - org_y)
+
+        inner = pygame.Rect(map_x + 1, map_y + 1, map_w - 2, map_h - 2)
+        old_clip = surface.get_clip()
+        surface.set_clip(inner)
+
+        on_map = False
+        missing = 0
+        if tiles is not None:
+            z = int(zoom)
+            tx0 = int(math.floor((org_x + inner.left) / TILE))
+            tx1 = int(math.floor((org_x + inner.right) / TILE))
+            ty0 = int(math.floor((org_y + inner.top) / TILE))
+            ty1 = int(math.floor((org_y + inner.bottom) / TILE))
+            for ty in range(ty0, ty1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    img = tiles.get(z, tx, ty)
+                    if img is None:
+                        missing += 1
+                        continue
+                    surface.blit(img, (int(tx * TILE - org_x), int(ty * TILE - org_y)))
+                    on_map = True
+            if on_map:
+                # Dim the imagery so the trail and markers stay the brightest thing on screen
+                if self._shade is None or self._shade.get_size() != inner.size:
+                    self._shade = pygame.Surface(inner.size, pygame.SRCALPHA)
+                    self._shade.fill((0, 0, 0, 80))
+                surface.blit(self._shade, inner.topleft)
+
+        # Trail, dim to bright; dark under-stroke when it sits on imagery
+        n = len(trail_list)
+        pts_px = [geo_to_px(la, lo) for la, lo in trail_list]
+        for i in range(1, n):
+            t = i / n
+            thickness = 1 if t < 0.5 else 2
+            if on_map:
+                pygame.draw.line(surface, (0, 0, 0), pts_px[i - 1], pts_px[i], thickness + 2)
+                color = (int(80 + 100 * t), int(160 + 70 * t), 255)
+            else:
+                color = (int(20 + 40 * t), int(40 + 120 * t), int(80 + 175 * t))
+            pygame.draw.line(surface, color, pts_px[i - 1], pts_px[i], thickness)
+
+        if self.start_pos is not None:
+            sx, sy = geo_to_px(self.start_pos[0], self.start_pos[1])
+            if on_map:
+                pygame.draw.circle(surface, (0, 0, 0), (sx, sy), 6)
+            pygame.draw.circle(surface, config.color('best_green'), (sx, sy), 4)
+
+        if has_fix:
+            cx, cy = geo_to_px(lat, lon)
+            pygame.draw.circle(surface, (0, 60, 130), (cx, cy), 10)
+            pygame.draw.circle(surface, (0, 150, 255), (cx, cy), 6)
+            pygame.draw.circle(surface, (200, 230, 255), (cx, cy), 3)
+
+        surface.set_clip(old_clip)
+        pygame.draw.rect(surface, config.color('panel_border'),
+                         (map_x, map_y, map_w, map_h), 1, border_radius=8)
+
+        # Compass: N arrow in top-right corner of map
+        nx, ny = map_x + map_w - 18, map_y + 18
+        label = config.color('text') if on_map else config.color('text_dim')
+        draw_text(surface, fonts, "N", nx, ny, size=11, color=label, bold=True, anchor='center')
+        pygame.draw.line(surface, label, (nx, ny + 7), (nx, ny + 16), 1)
+
+        if tiles is not None:
+            if on_map:
+                draw_text(surface, fonts, tiles.credit, map_x + 8, map_y + map_h - 16,
+                          size=11, color=config.color('text'))
+            if missing:
+                state = "MAP OFFLINE" if (tiles.offline() or not tiles.online) else "MAP LOADING"
+                draw_text(surface, fonts, state, map_x + 8, map_y + 8,
+                          size=11, color=config.color('text_dim'))
+        if n < 2:
+            draw_text(surface, fonts, "BUILDING TRAIL...", map_x + map_w // 2, map_y + 16,
+                      size=12, color=config.color('text'), anchor='center')
 
     def draw(self, surface, data, fonts, page_idx=0, page_total=1):
         W, H = surface.get_size()
@@ -634,116 +772,7 @@ class GPSScreen:
         pygame.draw.rect(surface, config.color('panel_border'),
                         (map_x, map_y, map_w, map_h), 1, border_radius=8)
 
-        # Padding inside the map box
-        pad = 20
-        draw_x = map_x + pad
-        draw_y = map_y + pad
-        draw_w = map_w - pad * 2
-        draw_h = map_h - pad * 2
-
-        if len(self.trail) >= 2:
-            trail_list = list(self.trail)
-
-            # Include start position in bounds so it's always visible
-            all_points = trail_list[:]
-            if self.start_pos is not None:
-                all_points.append(self.start_pos)
-
-            # Find bounds
-            lats = [p[0] for p in all_points]
-            lons = [p[1] for p in all_points]
-            min_lat, max_lat = min(lats), max(lats)
-            min_lon, max_lon = min(lons), max(lons)
-
-            # Add margin so the dot isn't right on the edge
-            lat_range = max_lat - min_lat
-            lon_range = max_lon - min_lon
-
-            # Minimum range so early samples don't produce a giant dot
-            if lat_range < 0.0001:
-                lat_range = 0.0001
-                mid = (max_lat + min_lat) / 2
-                min_lat = mid - lat_range / 2
-                max_lat = mid + lat_range / 2
-            if lon_range < 0.0001:
-                lon_range = 0.0001
-                mid = (max_lon + min_lon) / 2
-                min_lon = mid - lon_range / 2
-                max_lon = mid + lon_range / 2
-
-            # Margin (10% each side)
-            margin = 0.1
-            min_lat -= lat_range * margin
-            max_lat += lat_range * margin
-            min_lon -= lon_range * margin
-            max_lon += lon_range * margin
-            lat_range = max_lat - min_lat
-            lon_range = max_lon - min_lon
-
-            # Aspect ratio correction (latitude degrees are taller than longitude)
-            # cos(lat) corrects for map projection
-            mid_lat_rad = math.radians((min_lat + max_lat) / 2)
-            lon_scale = math.cos(mid_lat_rad)
-
-            # Scale to fit draw area while maintaining aspect ratio
-            geo_w = lon_range * lon_scale
-            geo_h = lat_range
-            scale_x = draw_w / geo_w if geo_w > 0 else 1
-            scale_y = draw_h / geo_h if geo_h > 0 else 1
-            scale = min(scale_x, scale_y)
-
-            # Center the track in the draw area
-            rendered_w = geo_w * scale
-            rendered_h = geo_h * scale
-            offset_x = draw_x + (draw_w - rendered_w) / 2
-            offset_y = draw_y + (draw_h - rendered_h) / 2
-
-            def geo_to_px(la, lo):
-                px = offset_x + (lo - min_lon) * lon_scale * scale
-                py = offset_y + rendered_h - (la - min_lat) * scale  # Y flipped
-                return int(px), int(py)
-
-            # Draw trail with fading color
-            for i in range(1, len(trail_list)):
-                # Fade from dim to bright
-                t = i / len(trail_list)
-                r = int(20 + 40 * t)
-                g = int(40 + 120 * t)
-                b = int(80 + 175 * t)
-                p1 = geo_to_px(trail_list[i-1][0], trail_list[i-1][1])
-                p2 = geo_to_px(trail_list[i][0], trail_list[i][1])
-                # Only draw if points are within the map area
-                if (map_x <= p1[0] <= map_x + map_w and map_x <= p2[0] <= map_x + map_w and
-                    map_y <= p1[1] <= map_y + map_h and map_y <= p2[1] <= map_y + map_h):
-                    thickness = 1 if t < 0.5 else 2
-                    pygame.draw.line(surface, (r, g, b), p1, p2, thickness)
-
-            # Current position dot (glow effect)
-            cx, cy = geo_to_px(lat, lon)
-            if map_x <= cx <= map_x + map_w and map_y <= cy <= map_y + map_h:
-                pygame.draw.circle(surface, (0, 60, 130), (cx, cy), 10)
-                pygame.draw.circle(surface, (0, 150, 255), (cx, cy), 6)
-                pygame.draw.circle(surface, (200, 230, 255), (cx, cy), 3)
-
-            # Start position marker (small green dot, pinned to first GPS fix)
-            if self.start_pos is not None:
-                sx, sy = geo_to_px(self.start_pos[0], self.start_pos[1])
-                if map_x <= sx <= map_x + map_w and map_y <= sy <= map_y + map_h:
-                    pygame.draw.circle(surface, config.color('best_green'), (sx, sy), 4)
-
-            # Compass: N arrow in top-right corner of map
-            nx, ny = map_x + map_w - 18, map_y + 18
-            draw_text(surface, fonts, "N", nx, ny, size=11,
-                      color=config.color('text_dim'), bold=True, anchor='center')
-            pygame.draw.line(surface, config.color('text_dim'),
-                           (nx, ny + 7), (nx, ny + 16), 1)
-
-        else:
-            # No trail yet
-            msg = "WAITING FOR GPS..." if lat == 0.0 else "BUILDING TRAIL..."
-            draw_text(surface, fonts, msg,
-                     map_x + map_w // 2, map_y + map_h // 2,
-                     size=16, color=config.color('text_dim'), anchor='center')
+        self._draw_map(surface, fonts, lat, lon, (map_x, map_y, map_w, map_h))
 
         draw_page_dots(surface, W // 2, H - 10, page_total, page_idx)
 
