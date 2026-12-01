@@ -31,6 +31,18 @@ DEFAULT_CONFIG = {
         'title': 'Race Dash',
         'brightness': 100,        # 0-100, Pi backlight only
         'touch_enabled': True,    # False = ignore touchscreen (use button/keys only)
+        'min_font': 12,           # smallest text in px on the 800x480 layout canvas
+    },
+
+    # ── Controls ─────────────────────────────────────────────
+    # Dash knob on the logger board's J12, reaching the Pi through jumpers JP34-JP36.
+    # Turn = move, push = select, hold = back. See race_dash_input.py.
+    'controls': {
+        'knob_enabled': True,
+        'knob_a': 17,             # BCM GPIO (Pi pin 11)
+        'knob_b': 18,             # BCM GPIO (Pi pin 12)
+        'knob_push': 24,          # BCM GPIO (Pi pin 18)
+        'hold_ms': 700,           # push held this long = back
     },
 
     # ── Engine / RPM ─────────────────────────────────────────
@@ -163,8 +175,7 @@ def speed_label():
     return config.get('units', 'speed').upper()
 
 def temp_label():
-    u = config.get('units', 'temp')
-    return f"deg{u}"
+    return "°" + config.get('units', 'temp')
 
 def pressure_label():
     return config.get('units', 'pressure')

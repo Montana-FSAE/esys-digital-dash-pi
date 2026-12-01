@@ -119,6 +119,17 @@ Bench test without a logger board: flash the NUCLEO-G474RE build of the logger f
 
 Tests: `python -m pytest -q test_scripts/test_race_dash_logger.py` (no hardware needed).
 
+**Dash knob.** The J12 push-rotate knob reaches the Pi on GPIO17 (A), GPIO18 (B) and GPIO24 (push)
+once jumpers JP34-JP36 on the logger board are closed (they ship open for a CAN HAT). The dash reads
+it with gpiozero (`sudo apt install -y python3-gpiozero`): turn = move / change screen / adjust,
+push = select, hold 0.7 s = back. Pins and hold time are in `config['controls']`. Keyboard (pits):
+arrows, Enter, Esc = back, 1-9 = screen, S = settings, H = help, **Ctrl+Q = quit** (Esc no longer
+quits). Touch: swipe for screens, hold 1 s for settings.
+
+**Screen size.** Every screen is laid out on an 800x480 canvas and scaled to the panel with the aspect
+ratio kept, so any 5"/7" HDMI or DSI panel works; at 800x480 nothing is scaled. Fullscreen uses the
+panel's native resolution. `screen.min_font` (default 12 px) sets the smallest text.
+
 ### 2.4 Deploy Dash Code
 
 ```bash
