@@ -23,6 +23,7 @@ from race_dash_config import (config, SETTINGS_PAGES, SETTING_CHOICES,
     speed_label, temp_label, pressure_label)
 from race_dash_updater import Updater
 from race_dash_transfer import TransferManager
+from race_dash_logger import make_data_thread, stat_summary, stat_problems
 
 
 # ============================================================
@@ -1575,6 +1576,13 @@ class SettingsScreen:
     NAME = "Settings"
     DESC = "Configuration"
 
+    UPDATE_BUTTONS = [
+        ('flash_logger',  'FLASH LOGGER',       'Reflash Data Logger V2 over UART (stm32flash)'),
+        ('git_pull',      'UPDATE PI SOFTWARE', 'Git pull latest code from GitHub'),
+        ('restart_app',   'RESTART DASH APP',   'Restart to apply updates'),
+    ]
+    LOGGER_ACTIONS = ('log_new', 'log_close', 'log_mark')
+
     def __init__(self, app=None):
         self.app = app  # Reference to app for rebuild_screens
         self.page_names = list(SETTINGS_PAGES.keys()) + ['Screens', 'Update', 'Connect']
@@ -1674,7 +1682,7 @@ class SettingsScreen:
         if self.page_names[self.current_page] == 'Screens':
             return len(SCREEN_REGISTRY)
         if self.page_names[self.current_page] == 'Update':
-            return 4  # Flash, Reboot Teensy, Git Pull, Restart
+            return len(self.UPDATE_BUTTONS)
         if self.page_names[self.current_page] == 'Connect':
             return len(self._connect_rows())
         return len(SETTINGS_PAGES.get(self.page_names[self.current_page], []))
@@ -1698,6 +1706,10 @@ class SettingsScreen:
             self.dirty = True
             if self.app:
                 self.app.rebuild_screens()
+        elif action == 'flash_logger':
+            self.updater.flash_logger(self._link())
+        elif action in self.LOGGER_ACTIONS:
+            self._logger_action(action)
         elif action == 'flash_teensy':
             self.updater.flash_teensy()
         elif action == 'reboot_teensy':
@@ -1714,6 +1726,23 @@ class SettingsScreen:
             if self.app:
                 self.app.shutdown()
             self.updater.restart_app()
+
+    def _link(self):
+        """The running LoggerLink, or None (simulation / CSV mode)."""
+        t = getattr(self.app, 'can_thread', None) if self.app else None
+        return t if hasattr(t, 'send_command') else None
+
+    def _logger_action(self, action):
+        link = self._link()
+        if link is None:
+            self.transfer.status = "Logger link off (simulate on or protocol csv)"
+            return
+        if action == 'log_new':
+            link.command_async('New file', link.new_file)
+        elif action == 'log_close':
+            link.command_async('Close log', link.close_file)
+        elif action == 'log_mark':
+            link.command_async('Mark', link.mark, 'DASH')
 
     def _toggle_screen(self, screen_id):
         enabled = get_enabled_screen_ids()
@@ -1734,7 +1763,7 @@ class SettingsScreen:
             if self.selected_row < len(SCREEN_REGISTRY):
                 self._toggle_screen(SCREEN_REGISTRY[self.selected_row][0])
         elif page == 'Update':
-            actions = ['flash_teensy', 'reboot_teensy', 'git_pull', 'restart_app']
+            actions = [b[0] for b in self.UPDATE_BUTTONS]
             if self.selected_row < len(actions):
                 self._handle_action(actions[self.selected_row])
         elif page == 'Connect':
@@ -1916,12 +1945,7 @@ class SettingsScreen:
 
     def _draw_update_page(self, surface, fonts, W, H, row_start, row_h, row_gap):
         """Draw firmware/software update buttons"""
-        buttons = [
-            ('flash_teensy',  'FLASH TEENSY',       'Flash DASH_DAQ firmware.hex over USB'),
-            ('reboot_teensy', 'REBOOT TEENSY',      'Soft-reboot the Teensy DAQ'),
-            ('git_pull',      'UPDATE PI SOFTWARE',  'Git pull latest code from GitHub'),
-            ('restart_app',   'RESTART DASH APP',    'Restart to apply updates'),
-        ]
+        buttons = self.UPDATE_BUTTONS
 
         busy = self.updater.busy
 
@@ -1946,7 +1970,7 @@ class SettingsScreen:
                 btn_color = config.color('bar_bg')
                 text_color = config.color('text_dim')
                 btn_label = "..."
-            elif action == 'flash_teensy':
+            elif action in ('flash_teensy', 'flash_logger'):
                 btn_color = (180, 60, 20)
                 text_color = (255, 255, 255)
                 btn_label = "FLASH"
@@ -1988,71 +2012,118 @@ class SettingsScreen:
 
     def _connect_rows(self):
         """Build the selectable rows for the Connect tab (saved WiFi + actions)."""
-        rows = []
+        rows = [
+            {'action': 'log_new', 'data': None, 'label': 'NEW LOG FILE',
+             'sub': 'close the current log and start a new one'},
+            {'action': 'log_close', 'data': None, 'label': 'CLOSE LOG',
+             'sub': 'flush and stop logging (offload: USB-C or RS-422)'},
+            {'action': 'log_mark', 'data': None, 'label': 'MARK EVENT',
+             'sub': 'drop a marker into the log'},
+        ]
         for name in self.transfer.saved_networks():
             rows.append({'action': 'wifi_up', 'data': name,
                          'label': name, 'sub': 'tap to connect'})
-        rows.append({'action': 'download', 'data': None,
-                     'label': 'DOWNLOAD FROM TEENSY', 'sub': 'copy logs to Pi over SPI'})
         rows.append({'action': 'wifi_down', 'data': None,
                      'label': 'DISCONNECT WIFI', 'sub': ''})
         return rows
 
     def _draw_connect_page(self, surface, fonts, W, H, row_start, row_h, row_gap):
-        """WiFi connect + log download from the Teensy."""
-        # ── WiFi status header ──
+        """Logger status and controls, WiFi connect."""
+        # ── Logger status header ──
+        link = self._link()
+        if link is None:
+            lhdr, lcol = "Logger: link off (simulate on or protocol csv)", config.color('text_dim')
+            problems = []
+        elif not link.connected:
+            why = f" - {link.last_error}" if link.last_error else ""
+            lhdr = f"Logger: not connected ({link.port} @ {link.baud}){why}"
+            lcol = config.color('warning_red')
+            problems = []
+        else:
+            lhdr, lcol = "Logger: " + stat_summary(link.stat), config.color('best_green')
+            problems = stat_problems(link.stat)
+            if problems:
+                lcol = config.color('rpm_yellow')
+        draw_rounded_rect(surface, (12, row_start, W - 24, 30), config.color('panel'), radius=6)
+        draw_text(surface, fonts, lhdr[:90], 24, row_start + 15, size=13, color=lcol,
+                  bold=True, anchor='midleft')
+
+        # ── WiFi + logger problems header ──
         ssid, ip = self.transfer.wifi_status()
         hdr = f"WiFi: {ssid}   {ip}" if ssid else "WiFi: not connected"
-        draw_rounded_rect(surface, (12, row_start, W - 24, 34), config.color('panel'), radius=6)
-        draw_text(surface, fonts, hdr, 24, row_start + 17,
-                  size=14, color=config.color('best_green') if ssid else config.color('text_dim'),
-                  bold=True, anchor='midleft')
+        hy = row_start + 34
+        draw_rounded_rect(surface, (12, hy, W - 24, 26), config.color('panel'), radius=6)
+        draw_text(surface, fonts, hdr, 24, hy + 13, size=12,
+                  color=config.color('best_green') if ssid else config.color('text_dim'),
+                  anchor='midleft')
+        if problems:
+            draw_text(surface, fonts, ", ".join(problems)[:60], W - 24, hy + 13, size=12,
+                      color=config.color('warning_red'), anchor='midright')
 
         rows = self._connect_rows()
         busy = self.transfer.busy
-        y = row_start + 44
-        rh = 44
-        for i, r in enumerate(rows):
+        rh, gap = 40, 5
+        y0 = hy + 34
+        sy = H - 50                                   # status bar top
+        fit = max(1, (sy - 6 - y0) // (rh + gap))
+        # keep the selected row in view
+        if self.selected_row < self.scroll_offset:
+            self.scroll_offset = self.selected_row
+        elif self.selected_row >= self.scroll_offset + fit:
+            self.scroll_offset = self.selected_row - fit + 1
+        self.scroll_offset = max(0, min(self.scroll_offset, max(0, len(rows) - fit)))
+
+        y = y0
+        for i, r in enumerate(rows[self.scroll_offset:self.scroll_offset + fit],
+                              start=self.scroll_offset):
             is_sel = (i == self.selected_row)
             bg = config.color('panel_border') if is_sel else config.color('panel')
             draw_rounded_rect(surface, (12, y, W - 24, rh), bg, radius=8)
 
-            is_action = r['action'] in ('download', 'wifi_down')
-            label_color = config.color('text_dim') if busy else config.color('text')
-            draw_text(surface, fonts, r['label'], 24, y + 12,
-                      size=15, color=label_color, bold=True)
+            is_logger = r['action'] in self.LOGGER_ACTIONS
+            row_busy = busy and not is_logger
+            label_color = config.color('text_dim') if row_busy else config.color('text')
+            draw_text(surface, fonts, r['label'], 24, y + 8,
+                      size=14, color=label_color, bold=True)
             if r['sub']:
-                draw_text(surface, fonts, r['sub'], 24, y + 30,
+                draw_text(surface, fonts, r['sub'], 24, y + 25,
                           size=10, color=config.color('text_dim'))
 
-            btn_w, btn_h = 90, rh - 12
+            btn_w, btn_h = 90, rh - 10
             btn_x = W - 24 - btn_w
-            if busy:
+            if row_busy:
                 btn_color, tcol, blabel = config.color('bar_bg'), config.color('text_dim'), "..."
-            elif r['action'] == 'download':
-                btn_color, tcol, blabel = (20, 120, 60), (255, 255, 255), "DOWNLOAD"
+            elif r['action'] == 'log_new':
+                btn_color, tcol, blabel = (20, 120, 60), (255, 255, 255), "NEW"
+            elif r['action'] == 'log_close':
+                btn_color, tcol, blabel = (140, 40, 40), (255, 255, 255), "CLOSE"
+            elif r['action'] == 'log_mark':
+                btn_color, tcol, blabel = (20, 100, 180), (255, 255, 255), "MARK"
             elif r['action'] == 'wifi_down':
                 btn_color, tcol, blabel = (140, 40, 40), (255, 255, 255), "OFF"
             else:
                 btn_color, tcol, blabel = config.color('bar_bg'), config.color('accent'), "CONNECT"
-            draw_rounded_rect(surface, (btn_x, y + 6, btn_w, btn_h), btn_color, radius=6)
+            draw_rounded_rect(surface, (btn_x, y + 5, btn_w, btn_h), btn_color, radius=6)
             draw_text(surface, fonts, blabel, btn_x + btn_w // 2, y + rh // 2,
                       size=13, color=tcol, bold=True, anchor='center')
 
-            if not busy:
+            if not row_busy:
                 self.touch_regions.append({
                     'rect': pygame.Rect(12, y, W - 24, rh),
                     'action': r['action'], 'data': r['data']
                 })
-            y += rh + 6
+            y += rh + gap
+        if self.scroll_offset + fit < len(rows):
+            draw_text(surface, fonts, "v more v", W // 2, y - 2, size=10,
+                      color=config.color('text_dim'), anchor='midtop')
 
-        # ── transfer status + progress bar ──
-        sy = H - 50
+        # ── status: last logger command, else WiFi/transfer status ──
+        status = (link.last_command if (link is not None and link.last_command)
+                  else self.transfer.status)
         draw_rounded_rect(surface, (12, sy, W - 24, 38), config.color('panel'), radius=8)
-        scol = config.color('warning_red') if 'ERROR' in self.transfer.status or \
-            'FAILED' in self.transfer.status else config.color('text')
-        draw_text(surface, fonts, self.transfer.status, 24, sy + 12,
-                  size=13, color=scol)
+        bad = any(w in status for w in ('ERROR', 'FAILED', 'refused', 'no reply'))
+        draw_text(surface, fonts, status, 24, sy + 12, size=13,
+                  color=config.color('warning_red') if bad else config.color('text'))
         if busy and self.transfer.progress > 0:
             bar_w = int((W - 48) * min(1.0, self.transfer.progress))
             draw_rounded_rect(surface, (24, sy + 28, bar_w, 5),
@@ -2153,7 +2224,8 @@ class RaceDashApp:
 
         # Data acquisition
         self.buffer = SignalBuffer()
-        self.can_thread = CANThread(self.buffer, simulate=config.get('data', 'simulate'))
+        # Data Logger V2 link by default; simulation or the old CSV reader per config['data']
+        self.can_thread = make_data_thread(self.buffer, config)
         self.can_thread.start()
 
         # Ensure screens config section exists

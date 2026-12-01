@@ -90,6 +90,35 @@ ls -la /dev/ttyAMA0
 - [ ] Serial console disabled, hardware serial enabled
 - [ ] `/dev/ttyAMA0` exists with no getty using it
 
+### 2.3a Data Logger V2 (data-aq-v2) instead of the Nano
+
+The dash now defaults to the Data Logger V2 protocol (`config['data']['protocol'] = 'daq_v2'`,
+code in `race_dash_logger.py`). The Pi plugs straight into the logger board; the link is the Pi's
+PL011 UART on GPIO14/15 at **921600 baud** (115200 for a bring-up firmware build).
+
+```bash
+# /boot/firmware/config.txt (or /boot/config.txt on older images): give GPIO14/15 the PL011
+enable_uart=1
+dtoverlay=disable-bt          # 921600 is not reliable on the mini UART
+sudo systemctl disable hciuart
+# reboot, then /dev/serial0 -> ttyAMA0
+sudo apt install -y stm32flash   # only for Settings > Update > FLASH LOGGER
+```
+
+What the dash does on the link: reads `$DATA` (20 Hz), `$GPS`, `$IMU`, `$IO` and `$STAT`; pings the
+logger every second (its DBG1 LED shows the Pi link); sends the Pi clock once with `$CMD,TIME` if the
+year looks right (ignored once GPS has time); keeps `DRIVER` / `EVENT` info in step with the Driver
+settings. Settings > Connect shows logger state and faults and has NEW LOG FILE / CLOSE LOG /
+MARK EVENT. Settings > Update > FLASH LOGGER sends `$CMD,BOOT,<key>`, releases the port and runs
+`stm32flash` with `logger_firmware.bin` (or `update.logger_firmware`); the key is
+`update.logger_boot_key` and must match `BOARD_BOOT_KEY` in the firmware.
+
+Bench test without a logger board: flash the NUCLEO-G474RE build of the logger firmware
+(`cmake --preset Nucleo` in `data-aq-v2/firmware`), set `uart_port` to the Nucleo's COM port
+(`COM5`, `/dev/ttyACM0`, ...) and `uart_baud` to 115200, `simulate` false.
+
+Tests: `python -m pytest -q test_scripts/test_race_dash_logger.py` (no hardware needed).
+
 ### 2.4 Deploy Dash Code
 
 ```bash
@@ -98,6 +127,8 @@ cd /home/pi/dash
 # Copy these files (scp / USB / git):
 #   race_dash_config.py
 #   race_dash_core.py
+#   race_dash_logger.py
+#   race_dash_transfer.py
 #   race_dash_pygame.py
 #   race_dash_updater.py
 #   start_dash.sh

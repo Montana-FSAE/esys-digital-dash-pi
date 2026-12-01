@@ -26,6 +26,7 @@ DEPENDENCIES (on the Pi):
 """
 
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -146,6 +147,96 @@ class Updater:
         except Exception as e:
             self.status = f"ERROR: {e}"
         finally:
+            self.busy = False
+
+    # ── Flash Data Logger V2 (STM32G483) over the Pi UART ─────────
+    #
+    # R-PI-5: the Pi reflashes the logger through the STM32 system bootloader on
+    # the same UART the data link uses (USART2, PA2/PA3). Sequence:
+    #   1. $CMD,BOOT,<key>  -> the logger closes its log, powers the IMU down and
+    #      jumps to the bootloader (refused while moving or with the engine on).
+    #   2. The dash releases the serial port.
+    #   3. stm32flash -b 115200 -w <file> -v -g 0x08000000 <port>
+    #      (the bootloader auto-bauds; -g starts the new firmware).
+    #   4. The dash reopens the port; the logger reboots into the new firmware.
+    # Needs: sudo apt install stm32flash. The image is update.logger_firmware
+    # (.bin or .hex), default logger_firmware.bin next to this file. Build it from
+    # data-aq-v2/firmware (Release preset) and copy DataLoggerV2.bin/.hex across.
+
+    def _logger_image(self):
+        path = config.get('update', 'logger_firmware') or ''
+        if path and not os.path.isabs(path):
+            path = os.path.join(PROJECT_DIR, path)
+        if path and os.path.isfile(path):
+            return path
+        for name in ('logger_firmware.bin', 'logger_firmware.hex'):
+            p = os.path.join(PROJECT_DIR, name)
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def flash_logger(self, link):
+        """Flash the data logger through its bootloader. Background thread.
+
+        `link` is the running race_dash_logger.LoggerLink.
+        """
+        if self.busy:
+            return
+        if link is None or not hasattr(link, 'enter_bootloader'):
+            self.status = "ERROR: logger link not running (protocol daq_v2, simulate off)"
+            return
+        self.busy = True
+        threading.Thread(target=self._do_flash_logger, args=(link,), daemon=True).start()
+
+    def _do_flash_logger(self, link):
+        released = False
+        try:
+            tool = shutil.which('stm32flash')
+            if not tool:
+                self.status = "ERROR: stm32flash not installed (apt install stm32flash)"
+                return
+            image = self._logger_image()
+            if not image:
+                self.status = "ERROR: no logger_firmware.bin (set update.logger_firmware)"
+                return
+            if not link.connected:
+                self.status = "ERROR: logger not connected"
+                return
+
+            key = config.get('update', 'logger_boot_key') or 'FSAE-DAQ'
+            self.status = "Asking logger to enter bootloader..."
+            typ, reason = link.enter_bootloader(key)
+            if typ == 'NAK':
+                why = {'KEY': 'boot key mismatch', 'MOVING': 'car moving or engine on'}
+                self.status = f"Flash refused: {why.get(reason, reason)}"
+                return
+            if typ != 'ACK':
+                self.status = f"ERROR: no reply to BOOT ({reason})"
+                return
+
+            self.status = "Releasing serial port..."
+            released = link.release_port()
+            if not released:
+                self.status = "ERROR: could not release serial port"
+                return
+            time.sleep(0.5)                       # bootloader start-up
+
+            self.status = f"Flashing {os.path.basename(image)}..."
+            r = subprocess.run(
+                [tool, '-b', '115200', '-w', image, '-v', '-g', '0x08000000', link.port],
+                capture_output=True, text=True, timeout=300)
+            if r.returncode == 0:
+                self.status = "Logger flashed OK, restarting"
+            else:
+                lines = (r.stderr or r.stdout or 'flash failed').strip().splitlines()
+                self.status = f"Flash FAILED: {lines[-1][:60] if lines else '?'}"
+        except subprocess.TimeoutExpired:
+            self.status = "ERROR: stm32flash timed out (power-cycle the logger)"
+        except Exception as e:
+            self.status = f"ERROR: {e}"
+        finally:
+            if released:
+                link.reclaim_port()
             self.busy = False
 
     # ── Git Remote / Pi Software Update ───────────────────────────

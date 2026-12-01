@@ -63,11 +63,16 @@ DEFAULT_CONFIG = {
         'pressure': 'psi',        # 'psi' or 'bar'
     },
 
-    # ── Data Source (UART from Nano) ─────────────────────────
+    # ── Data Source (UART from the data logger) ──────────────
+    # protocol 'daq_v2': Data Logger V2 ($DATA/$STAT lines, race_dash_logger.py).
+    #   921600 baud normally; 115200 for a bring-up firmware build or the
+    #   NUCLEO-G474RE bench build (use its COM port, e.g. COM5 / /dev/ttyACM0).
+    # protocol 'csv': the old Teensy/Nano CSV stream (race_dash_core.UARTThread).
     'data': {
         'simulate': False,        # True = fake data for testing
-        'uart_port': '/dev/ttyAMA0',   # Pi GPIO UART
-        'uart_baud': 57600,            # Nano SoftwareSerial TX rate
+        'protocol': 'daq_v2',     # 'daq_v2' or 'csv'
+        'uart_port': '/dev/serial0',   # Pi PL011 UART (GPIO14/15)
+        'uart_baud': 921600,
     },
 
     # ── Driver / Event ───────────────────────────────────────
@@ -85,6 +90,9 @@ DEFAULT_CONFIG = {
         'build_firmware': True,    # True = pio build on Pi, False = use prebuilt hex
         'teensy_project': '',      # path to DASH_DAQ PlatformIO project (blank = use prebuilt firmware.hex)
         'teensy_env': 'teensy41',  # PlatformIO env name for the Teensy build
+        # Data Logger V2 reflash (Settings > Update > FLASH LOGGER, needs stm32flash)
+        'logger_firmware': '',     # .bin/.hex path; blank = logger_firmware.bin here
+        'logger_boot_key': 'FSAE-DAQ',  # must match BOARD_BOOT_KEY in the firmware
     },
 
     # ── Connectivity / Log transfer ─────────────────────────
@@ -290,6 +298,7 @@ SETTINGS_PAGES = {
     ],
     'Data': [
         ('data',     'simulate',    'Simulate Data',   'bool', 0, 0, 0),
+        ('data',     'protocol',    'Data Protocol',   'choice', 0, 0, 0),
         ('data',     'uart_baud',   'UART Baud Rate',  'choice', 0, 0, 0),
     ],
     'Driver': [
@@ -304,7 +313,8 @@ SETTING_CHOICES = {
     ('units', 'speed'):       ['mph', 'kph'],
     ('units', 'temp'):        ['F', 'C'],
     ('units', 'pressure'):    ['psi', 'bar'],
-    ('data', 'uart_baud'):    [9600, 57600, 115200, 230400, 460800],
+    ('data', 'uart_baud'):    [9600, 57600, 115200, 230400, 460800, 921600],
+    ('data', 'protocol'):     ['daq_v2', 'csv'],
     ('driver', 'name'):       ['Default', 'Driver 1', 'Driver 2', 'Driver 3'],
     ('driver', 'event'):      ['Endurance', 'Autocross', 'Skidpad', 'Acceleration', 'Practice'],
 }
