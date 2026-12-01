@@ -82,7 +82,15 @@ DEFAULT_CONFIG = {
     'update': {
         'git_repo': 'https://github.com/mattfredricks50/MONTANA_FSAE_DASH_V2.git',
         'git_branch': 'main',
-        'build_firmware': True,   # True = pio build on Pi, False = use prebuilt firmware.bin
+        'build_firmware': True,    # True = pio build on Pi, False = use prebuilt hex
+        'teensy_project': '',      # path to DASH_DAQ PlatformIO project (blank = use prebuilt firmware.hex)
+        'teensy_env': 'teensy41',  # PlatformIO env name for the Teensy build
+    },
+
+    # ── Connectivity / Log transfer ─────────────────────────
+    'connectivity': {
+        'spi_speed': 12000000,     # Pi SPI master clock for Teensy log download (Hz)
+        'upload_target': '',       # future: AWS bucket / rsync host for log upload
     },
 
     # ── Enabled Screens ──────────────────────────────────────

@@ -22,6 +22,7 @@ from race_dash_config import (config, SETTINGS_PAGES, SETTING_CHOICES,
     convert_speed, convert_temp, convert_pressure,
     speed_label, temp_label, pressure_label)
 from race_dash_updater import Updater
+from race_dash_transfer import TransferManager
 
 
 # ============================================================
@@ -1576,13 +1577,14 @@ class SettingsScreen:
 
     def __init__(self, app=None):
         self.app = app  # Reference to app for rebuild_screens
-        self.page_names = list(SETTINGS_PAGES.keys()) + ['Screens', 'Update']
+        self.page_names = list(SETTINGS_PAGES.keys()) + ['Screens', 'Update', 'Connect']
         self.current_page = 0
         self.selected_row = 0
         self.scroll_offset = 0  # Scroll for pages with many rows
         self.dirty = False
         self.touch_regions = []
         self.updater = Updater()
+        self.transfer = TransferManager()
 
     def handle_event(self, event):
         if event.type == pygame.MOUSEBUTTONDOWN:
@@ -1672,7 +1674,9 @@ class SettingsScreen:
         if self.page_names[self.current_page] == 'Screens':
             return len(SCREEN_REGISTRY)
         if self.page_names[self.current_page] == 'Update':
-            return 4  # Flash, Reset STM32, Git Pull, Restart
+            return 4  # Flash, Reboot Teensy, Git Pull, Restart
+        if self.page_names[self.current_page] == 'Connect':
+            return len(self._connect_rows())
         return len(SETTINGS_PAGES.get(self.page_names[self.current_page], []))
 
     def _handle_action(self, action, data=None):
@@ -1694,11 +1698,16 @@ class SettingsScreen:
             self.dirty = True
             if self.app:
                 self.app.rebuild_screens()
-        elif action == 'flash_stm32':
-            uart_thread = self.app.can_thread if self.app else None
-            self.updater.flash_stm32(uart_thread=uart_thread)
-        elif action == 'reset_stm32':
-            self.updater.reset_stm32_action()
+        elif action == 'flash_teensy':
+            self.updater.flash_teensy()
+        elif action == 'reboot_teensy':
+            self.updater.reboot_teensy()
+        elif action == 'wifi_up':
+            self.transfer.wifi_up(data)
+        elif action == 'wifi_down':
+            self.transfer.wifi_down()
+        elif action == 'download':
+            self.transfer.download()
         elif action == 'git_pull':
             self.updater.update_pi_software()
         elif action == 'restart_app':
@@ -1725,9 +1734,14 @@ class SettingsScreen:
             if self.selected_row < len(SCREEN_REGISTRY):
                 self._toggle_screen(SCREEN_REGISTRY[self.selected_row][0])
         elif page == 'Update':
-            actions = ['flash_stm32', 'reset_stm32', 'git_pull', 'restart_app']
+            actions = ['flash_teensy', 'reboot_teensy', 'git_pull', 'restart_app']
             if self.selected_row < len(actions):
                 self._handle_action(actions[self.selected_row])
+        elif page == 'Connect':
+            rows = self._connect_rows()
+            if self.selected_row < len(rows):
+                r = rows[self.selected_row]
+                self._handle_action(r['action'], r['data'])
         else:
             self._adjust_current(1)
 
@@ -1825,6 +1839,8 @@ class SettingsScreen:
             self._draw_screens_page(surface, fonts, W, H, row_start, row_h, row_gap)
         elif self.page_names[self.current_page] == 'Update':
             self._draw_update_page(surface, fonts, W, H, row_start, row_h, row_gap)
+        elif self.page_names[self.current_page] == 'Connect':
+            self._draw_connect_page(surface, fonts, W, H, row_start, row_h, row_gap)
         else:
             self._draw_settings_page(surface, fonts, W, H, row_start, row_h, row_gap)
 
@@ -1901,10 +1917,10 @@ class SettingsScreen:
     def _draw_update_page(self, surface, fonts, W, H, row_start, row_h, row_gap):
         """Draw firmware/software update buttons"""
         buttons = [
-            ('flash_stm32',  'FLASH STM32',       'Write firmware.bin to STM32 over UART'),
-            ('reset_stm32',  'RESET STM32',        'Reset the STM32 microcontroller'),
-            ('git_pull',     'UPDATE PI SOFTWARE',  'Git pull latest code from GitHub'),
-            ('restart_app',  'RESTART DASH APP',    'Restart to apply updates'),
+            ('flash_teensy',  'FLASH TEENSY',       'Flash DASH_DAQ firmware.hex over USB'),
+            ('reboot_teensy', 'REBOOT TEENSY',      'Soft-reboot the Teensy DAQ'),
+            ('git_pull',      'UPDATE PI SOFTWARE',  'Git pull latest code from GitHub'),
+            ('restart_app',   'RESTART DASH APP',    'Restart to apply updates'),
         ]
 
         busy = self.updater.busy
@@ -1930,7 +1946,7 @@ class SettingsScreen:
                 btn_color = config.color('bar_bg')
                 text_color = config.color('text_dim')
                 btn_label = "..."
-            elif action == 'flash_stm32':
+            elif action == 'flash_teensy':
                 btn_color = (180, 60, 20)
                 text_color = (255, 255, 255)
                 btn_label = "FLASH"
@@ -1969,6 +1985,78 @@ class SettingsScreen:
             spin_char = spinner[int(time.time() * 4) % 4]
             draw_text(surface, fonts, spin_char, W - 40, status_y + 22,
                       size=18, color=config.color('accent'), bold=True, anchor='center')
+
+    def _connect_rows(self):
+        """Build the selectable rows for the Connect tab (saved WiFi + actions)."""
+        rows = []
+        for name in self.transfer.saved_networks():
+            rows.append({'action': 'wifi_up', 'data': name,
+                         'label': name, 'sub': 'tap to connect'})
+        rows.append({'action': 'download', 'data': None,
+                     'label': 'DOWNLOAD FROM TEENSY', 'sub': 'copy logs to Pi over SPI'})
+        rows.append({'action': 'wifi_down', 'data': None,
+                     'label': 'DISCONNECT WIFI', 'sub': ''})
+        return rows
+
+    def _draw_connect_page(self, surface, fonts, W, H, row_start, row_h, row_gap):
+        """WiFi connect + log download from the Teensy."""
+        # ── WiFi status header ──
+        ssid, ip = self.transfer.wifi_status()
+        hdr = f"WiFi: {ssid}   {ip}" if ssid else "WiFi: not connected"
+        draw_rounded_rect(surface, (12, row_start, W - 24, 34), config.color('panel'), radius=6)
+        draw_text(surface, fonts, hdr, 24, row_start + 17,
+                  size=14, color=config.color('best_green') if ssid else config.color('text_dim'),
+                  bold=True, anchor='midleft')
+
+        rows = self._connect_rows()
+        busy = self.transfer.busy
+        y = row_start + 44
+        rh = 44
+        for i, r in enumerate(rows):
+            is_sel = (i == self.selected_row)
+            bg = config.color('panel_border') if is_sel else config.color('panel')
+            draw_rounded_rect(surface, (12, y, W - 24, rh), bg, radius=8)
+
+            is_action = r['action'] in ('download', 'wifi_down')
+            label_color = config.color('text_dim') if busy else config.color('text')
+            draw_text(surface, fonts, r['label'], 24, y + 12,
+                      size=15, color=label_color, bold=True)
+            if r['sub']:
+                draw_text(surface, fonts, r['sub'], 24, y + 30,
+                          size=10, color=config.color('text_dim'))
+
+            btn_w, btn_h = 90, rh - 12
+            btn_x = W - 24 - btn_w
+            if busy:
+                btn_color, tcol, blabel = config.color('bar_bg'), config.color('text_dim'), "..."
+            elif r['action'] == 'download':
+                btn_color, tcol, blabel = (20, 120, 60), (255, 255, 255), "DOWNLOAD"
+            elif r['action'] == 'wifi_down':
+                btn_color, tcol, blabel = (140, 40, 40), (255, 255, 255), "OFF"
+            else:
+                btn_color, tcol, blabel = config.color('bar_bg'), config.color('accent'), "CONNECT"
+            draw_rounded_rect(surface, (btn_x, y + 6, btn_w, btn_h), btn_color, radius=6)
+            draw_text(surface, fonts, blabel, btn_x + btn_w // 2, y + rh // 2,
+                      size=13, color=tcol, bold=True, anchor='center')
+
+            if not busy:
+                self.touch_regions.append({
+                    'rect': pygame.Rect(12, y, W - 24, rh),
+                    'action': r['action'], 'data': r['data']
+                })
+            y += rh + 6
+
+        # ── transfer status + progress bar ──
+        sy = H - 50
+        draw_rounded_rect(surface, (12, sy, W - 24, 38), config.color('panel'), radius=8)
+        scol = config.color('warning_red') if 'ERROR' in self.transfer.status or \
+            'FAILED' in self.transfer.status else config.color('text')
+        draw_text(surface, fonts, self.transfer.status, 24, sy + 12,
+                  size=13, color=scol)
+        if busy and self.transfer.progress > 0:
+            bar_w = int((W - 48) * min(1.0, self.transfer.progress))
+            draw_rounded_rect(surface, (24, sy + 28, bar_w, 5),
+                              config.color('accent'), radius=2)
 
     def _draw_settings_page(self, surface, fonts, W, H, row_start, row_h, row_gap):
         """Draw normal settings rows"""
