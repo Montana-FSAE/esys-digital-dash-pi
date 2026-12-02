@@ -121,6 +121,7 @@ DEFAULT_CONFIG = {
         'enabled': True,
         'imagery': 'usgs',         # 'usgs' (public domain, US) or 'esri' (global, sharper)
         'online': True,            # False = cached tiles only, never touch the network
+        'orientation': 'north',    # 'north' = north up, 'heading' = direction of travel up
         'cache_dir': 'map_tiles',  # relative to this folder
         'max_zoom': 18,
     },
@@ -326,6 +327,7 @@ SETTINGS_PAGES = {
     ],
     'Map': [
         ('map',      'enabled',     'GPS Map',         'bool', 0, 0, 0),
+        ('map',      'orientation', 'Map Up',          'choice', 0, 0, 0),
         ('map',      'imagery',     'Imagery',         'choice', 0, 0, 0),
         ('map',      'online',      'Download Tiles',  'bool', 0, 0, 0),
     ],
@@ -344,6 +346,7 @@ SETTING_CHOICES = {
     ('data', 'uart_baud'):    [9600, 57600, 115200, 230400, 460800, 921600],
     ('data', 'protocol'):     ['daq_v2', 'csv'],
     ('map', 'imagery'):       ['usgs', 'esri'],
+    ('map', 'orientation'):   ['north', 'heading'],
     ('driver', 'name'):       ['Default', 'Driver 1', 'Driver 2', 'Driver 3'],
     ('driver', 'event'):      ['Endurance', 'Autocross', 'Skidpad', 'Acceleration', 'Practice'],
 }
