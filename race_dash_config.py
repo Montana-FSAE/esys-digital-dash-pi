@@ -31,6 +31,18 @@ DEFAULT_CONFIG = {
         'title': 'Race Dash',
         'brightness': 100,        # 0-100, Pi backlight only
         'touch_enabled': True,    # False = ignore touchscreen (use button/keys only)
+        'min_font': 12,           # smallest text in px on the 800x480 layout canvas
+    },
+
+    # ── Controls ─────────────────────────────────────────────
+    # Dash knob on the logger board's J12, reaching the Pi through jumpers JP34-JP36.
+    # Turn = move, push = select, hold = back. See race_dash_input.py.
+    'controls': {
+        'knob_enabled': True,
+        'knob_a': 17,             # BCM GPIO (Pi pin 11)
+        'knob_b': 18,             # BCM GPIO (Pi pin 12)
+        'knob_push': 24,          # BCM GPIO (Pi pin 18)
+        'hold_ms': 700,           # push held this long = back
     },
 
     # ── Engine / RPM ─────────────────────────────────────────
@@ -63,11 +75,16 @@ DEFAULT_CONFIG = {
         'pressure': 'psi',        # 'psi' or 'bar'
     },
 
-    # ── Data Source (UART from Nano) ─────────────────────────
+    # ── Data Source (UART from the data logger) ──────────────
+    # protocol 'daq_v2': Data Logger V2 ($DATA/$STAT lines, race_dash_logger.py).
+    #   921600 baud normally; 115200 for a bring-up firmware build or the
+    #   NUCLEO-G474RE bench build (use its COM port, e.g. COM5 / /dev/ttyACM0).
+    # protocol 'csv': the old Teensy/Nano CSV stream (race_dash_core.UARTThread).
     'data': {
         'simulate': False,        # True = fake data for testing
-        'uart_port': '/dev/ttyAMA0',   # Pi GPIO UART
-        'uart_baud': 57600,            # Nano SoftwareSerial TX rate
+        'protocol': 'daq_v2',     # 'daq_v2' or 'csv'
+        'uart_port': '/dev/serial0',   # Pi PL011 UART (GPIO14/15)
+        'uart_baud': 921600,
     },
 
     # ── Driver / Event ───────────────────────────────────────
@@ -82,7 +99,33 @@ DEFAULT_CONFIG = {
     'update': {
         'git_repo': 'https://github.com/mattfredricks50/MONTANA_FSAE_DASH_V2.git',
         'git_branch': 'main',
-        'build_firmware': True,   # True = pio build on Pi, False = use prebuilt firmware.bin
+        'build_firmware': True,    # True = pio build on Pi, False = use prebuilt hex
+        'teensy_project': '',      # path to DASH_DAQ PlatformIO project (blank = use prebuilt firmware.hex)
+        'teensy_env': 'teensy41',  # PlatformIO env name for the Teensy build
+        # Data Logger V2 reflash (Settings > Update > FLASH LOGGER, needs stm32flash)
+        'logger_firmware': '',     # .bin/.hex path; blank = logger_firmware.bin here
+        'logger_boot_key': 'FSAE-DAQ',  # must match BOARD_BOOT_KEY in the firmware
+    },
+
+    # ── Connectivity / Log transfer ─────────────────────────
+    'connectivity': {
+        'spi_speed': 12000000,     # Pi SPI master clock for Teensy log download (Hz)
+        'upload_target': '',       # future: AWS bucket / rsync host for log upload
+    },
+
+    # ── GPS page map (race_dash_map.py) ──────────────────────
+    # Hybrid map under the GPS trail: satellite imagery + streets + labels, free sources.
+    # Tiles are cached on disk; seed a track on Wi-Fi with
+    #   python race_dash_map.py --lat <lat> --lon <lon> --radius 1500
+    'map': {
+        'enabled': True,
+        'imagery': 'usgs',         # 'usgs' (public domain, US) or 'esri' (global, sharper)
+        'online': True,            # False = cached tiles only, never touch the network
+        'orientation': 'north',    # 'north' = north up, 'heading' = direction of travel up
+        'zoom': 'auto',            # 'auto' = fit the lap around the car, or a fixed level 14-19
+                                   #   (17 is about 1 m per pixel; each step halves/doubles it)
+        'cache_dir': 'map_tiles',  # relative to this folder
+        'max_zoom': 18,            # closest the auto zoom goes
     },
 
     # ── Enabled Screens ──────────────────────────────────────
@@ -147,8 +190,7 @@ def speed_label():
     return config.get('units', 'speed').upper()
 
 def temp_label():
-    u = config.get('units', 'temp')
-    return f"deg{u}"
+    return "°" + config.get('units', 'temp')
 
 def pressure_label():
     return config.get('units', 'pressure')
@@ -282,7 +324,15 @@ SETTINGS_PAGES = {
     ],
     'Data': [
         ('data',     'simulate',    'Simulate Data',   'bool', 0, 0, 0),
+        ('data',     'protocol',    'Data Protocol',   'choice', 0, 0, 0),
         ('data',     'uart_baud',   'UART Baud Rate',  'choice', 0, 0, 0),
+    ],
+    'Map': [
+        ('map',      'enabled',     'GPS Map',         'bool', 0, 0, 0),
+        ('map',      'orientation', 'Map Up',          'choice', 0, 0, 0),
+        ('map',      'zoom',        'Map Zoom',        'choice', 0, 0, 0),
+        ('map',      'imagery',     'Imagery',         'choice', 0, 0, 0),
+        ('map',      'online',      'Download Tiles',  'bool', 0, 0, 0),
     ],
     'Driver': [
         # Shown on dash and tagged in log files
@@ -296,7 +346,11 @@ SETTING_CHOICES = {
     ('units', 'speed'):       ['mph', 'kph'],
     ('units', 'temp'):        ['F', 'C'],
     ('units', 'pressure'):    ['psi', 'bar'],
-    ('data', 'uart_baud'):    [9600, 57600, 115200, 230400, 460800],
+    ('data', 'uart_baud'):    [9600, 57600, 115200, 230400, 460800, 921600],
+    ('data', 'protocol'):     ['daq_v2', 'csv'],
+    ('map', 'imagery'):       ['usgs', 'esri'],
+    ('map', 'orientation'):   ['north', 'heading'],
+    ('map', 'zoom'):          ['auto', 14, 15, 16, 17, 18, 19],
     ('driver', 'name'):       ['Default', 'Driver 1', 'Driver 2', 'Driver 3'],
     ('driver', 'event'):      ['Endurance', 'Autocross', 'Skidpad', 'Acceleration', 'Practice'],
 }

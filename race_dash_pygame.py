@@ -22,6 +22,14 @@ from race_dash_config import (config, SETTINGS_PAGES, SETTING_CHOICES,
     convert_speed, convert_temp, convert_pressure,
     speed_label, temp_label, pressure_label)
 from race_dash_updater import Updater
+from race_dash_transfer import TransferManager
+from race_dash_logger import make_data_thread, stat_summary, stat_problems
+from race_dash_map import TileCache, world_px, TILE
+from race_dash_input import ACTION_EVENT, KEY_HELP, key_action, open_knob, post
+
+
+# Logical layout size. Every screen draws on this canvas; RaceDashApp scales it to the panel.
+CANVAS_W, CANVAS_H = 800, 480
 
 
 # ============================================================
@@ -44,6 +52,9 @@ class FontManager:
                     self.custom_font_path = os.path.join(font_dir, f)
 
     def get(self, size, bold=False):
+        # Smallest text allowed on the canvas. On a 5" 800x480 panel (about 187 px/inch) a 12 px
+        # font is roughly 1.6 mm tall; anything smaller is unreadable at arm's length.
+        size = max(size, config.get('screen', 'min_font') or 12)
         key = (size, bold)
         if key not in self._cache:
             if bold and self.custom_bold_path:
@@ -209,12 +220,14 @@ def draw_warning_panel(surface, fonts, x, y, w, h, data):
 def draw_page_dots(surface, cx, cy, total, active):
     if total <= 1:
         return
-    spacing = min(16, (surface.get_width() - 40) // max(total, 1))
+    spacing = min(22, (surface.get_width() - 40) // max(total, 1))
     start_x = cx - (total - 1) * spacing // 2
     for i in range(total):
         x = start_x + i * spacing
-        color = config.color('text') if i == active else config.color('shift_off')
-        pygame.draw.circle(surface, color, (x, cy), 4)
+        if i == active:
+            pygame.draw.circle(surface, config.color('text'), (x, cy), 6)
+        else:
+            pygame.draw.circle(surface, config.color('text_dim'), (x, cy), 4)
 
 
 def draw_clt(surface, fonts, x, y, data, flash_state, size=32):
@@ -542,9 +555,22 @@ class GPSScreen:
         self.flash_counter = 0
         self.last_lat = 0.0
         self.last_lon = 0.0
+        self.tiles = None                 # TileCache, made on first draw (needs config)
+        self._shade = None
+        self._base_buf = None             # north-up tiles around the cache anchor
+        self._map_cache = None            # turned/scaled map image and what it was built for
+        self.map_rebuilds = 0
+        self._zoom = None                 # shown zoom (eases toward _zoom_target)
+        self._zoom_target = None
+        self._angle = 0.0                 # shown map rotation, degrees CCW
+        self._view_t = 0.0
+        self.heading = None               # course over ground, degrees from north
+        self._hdg_anchor = None
+
+    HEADING_STEP_M = 3.0      # recompute heading after moving this far (GPS noise at a standstill)
 
     def update(self, data):
-        """Record GPS trail. Called every frame regardless of active screen."""
+        """Record GPS trail and track heading. Called every frame regardless of active screen."""
         lat = data.get('lat', 0.0)
         lon = data.get('lon', 0.0)
         if lat != 0.0 and lon != 0.0:
@@ -554,6 +580,261 @@ class GPSScreen:
                 self.trail.append((lat, lon))
                 self.last_lat = lat
                 self.last_lon = lon
+                self._update_heading(lat, lon)
+
+    def _update_heading(self, lat, lon):
+        """Course over ground from successive fixes (the logger sends no heading), smoothed."""
+        if self._hdg_anchor is None:
+            self._hdg_anchor = (lat, lon)
+            return
+        a_lat, a_lon = self._hdg_anchor
+        north_m = (lat - a_lat) * 111320.0
+        east_m = (lon - a_lon) * 111320.0 * math.cos(math.radians(lat))
+        if math.hypot(north_m, east_m) < self.HEADING_STEP_M:
+            return
+        self._hdg_anchor = (lat, lon)
+        new = math.degrees(math.atan2(east_m, north_m)) % 360.0
+        if self.heading is None:
+            self.heading = new
+        else:
+            diff = (new - self.heading + 540.0) % 360.0 - 180.0   # shortest way round
+            self.heading = (self.heading + 0.5 * diff) % 360.0
+
+    def _tile_cache(self):
+        """The map tile cache per config['map'], or None with the map turned off."""
+        mc = config.get('map')
+        if not mc.get('enabled', True):
+            return None
+        imagery = mc.get('imagery', 'usgs')
+        online = bool(mc.get('online', True))
+        if self.tiles is None:
+            root = mc.get('cache_dir') or 'map_tiles'
+            if not os.path.isabs(root):
+                root = os.path.join(os.path.dirname(os.path.abspath(__file__)), root)
+            self.tiles = TileCache(root, imagery, online)
+        else:
+            self.tiles.configure(imagery, online)
+        return self.tiles
+
+    MAP_MARGIN = 70           # px of slack around the panel in the cached map image
+    ZOOM_STEP = 0.25          # target zoom moves in these steps (hysteresis), then eases there
+    ZOOM_EASE = 2.5           # 1/s: how fast the shown zoom closes on the target
+    TURN_STEP = 3.0           # degrees the heading must change before the map image is turned again
+
+    def _build_base(self, tiles, z, anchor, side):
+        """North-up tiles + shade at whole zoom z, anchor (world px at z) at the centre.
+        Returns (surface, tiles_missing)."""
+        buf = self._base_buf
+        if buf is None or buf.get_width() != side:
+            buf = self._base_buf = pygame.Surface((side, side))
+        buf.fill(config.color('panel'))
+        org_x = anchor[0] - side / 2
+        org_y = anchor[1] - side / 2
+        drawn = missing = 0
+        for ty in range(int(math.floor(org_y / TILE)), int(math.floor((org_y + side) / TILE)) + 1):
+            for tx in range(int(math.floor(org_x / TILE)), int(math.floor((org_x + side) / TILE)) + 1):
+                img = tiles.get(z, tx, ty)
+                if img is None:
+                    missing += 1
+                    continue
+                buf.blit(img, (int(round(tx * TILE - org_x)), int(round(ty * TILE - org_y))))
+                drawn += 1
+        if drawn:
+            if self._shade is None or self._shade.get_width() != side:
+                self._shade = pygame.Surface((side, side), pygame.SRCALPHA)
+                self._shade.fill((0, 0, 0, 80))
+            buf.blit(self._shade, (0, 0))
+        return (buf if drawn else None), missing
+
+    def _view(self, lat, lon, trail_list, heading_up, max_zoom, inner, fixed_zoom=None):
+        """Shown zoom (eased, fractional) and map angle (stepped) for this frame.
+        fixed_zoom: a constant level from Settings > Map > Map Zoom, or None to fit the trail."""
+        now = time.monotonic()
+        dt = min(0.25, now - self._view_t) if self._view_t else 0.0
+        self._view_t = now
+
+        if fixed_zoom is not None:
+            # Constant zoom: ease to it (only moves when the setting is changed)
+            self._zoom_target = max(2.0, min(float(fixed_zoom), 19.0))   # max_zoom is for auto only
+        else:
+            # Auto: fit the farthest trail point from the car inside the panel
+            c_x0, c_y0 = world_px(lat, lon, 0)
+            pts = trail_list + ([self.start_pos] if self.start_pos is not None else [])
+            reach = 0.0
+            for la, lo in pts:
+                wx, wy = world_px(la, lo, 0)
+                dx, dy = abs(wx - c_x0), abs(wy - c_y0)
+                # rotating map: any direction can face any edge, so use the true distance
+                reach = max(reach, math.hypot(dx, dy) if heading_up else max(dx * inner.h / inner.w, dy))
+            half = inner.h / 2 - 24
+            want = math.log2(half / reach) if reach > 1e-12 else 17.0
+            want = max(2.0, min(want, float(max_zoom)))
+            if self._zoom_target is None or abs(want - self._zoom_target) > self.ZOOM_STEP:
+                self._zoom_target = min(float(max_zoom), round(want / self.ZOOM_STEP) * self.ZOOM_STEP)
+        if self._zoom is None:
+            self._zoom = self._zoom_target
+        else:
+            self._zoom += (self._zoom_target - self._zoom) * min(1.0, dt * self.ZOOM_EASE)
+            if abs(self._zoom_target - self._zoom) < 0.005:
+                self._zoom = self._zoom_target
+
+        target_angle = (self.heading or 0.0) if heading_up else 0.0
+        diff = (target_angle - self._angle + 540.0) % 360.0 - 180.0
+        if abs(diff) >= self.TURN_STEP or (not heading_up and self._angle != 0.0):
+            self._angle = target_angle % 360.0
+        return self._zoom, self._angle
+
+    def _draw_map(self, surface, fonts, lat, lon, rect):
+        """Map panel centred on the car: hybrid satellite/streets tiles (when on), GPS trail,
+        start marker and a car arrow. Orientation per config map.orientation: 'north' keeps
+        north up, 'heading' turns the map so the direction of travel is up.
+
+        The tiles are drawn once, north-up at a whole zoom, around an anchor point; the turned
+        and scaled copy of that is cached and only rebuilt when the map turns TURN_STEP degrees,
+        the zoom moves, the car nears the edge of the image, or new tiles come in. Each frame
+        just shifts the cached image and draws the trail lines on top."""
+        map_x, map_y, map_w, map_h = rect
+        tiles = self._tile_cache()
+        mc = config.get('map')
+        max_zoom = int(mc.get('max_zoom') or 18)
+        heading_up = mc.get('orientation', 'north') == 'heading'
+        has_fix = lat != 0.0 and lon != 0.0
+        trail_list = list(self.trail)
+        if not has_fix and trail_list:
+            lat, lon = trail_list[-1]
+        if not has_fix and not trail_list:
+            draw_text(surface, fonts, "WAITING FOR GPS...", map_x + map_w // 2, map_y + map_h // 2,
+                      size=16, color=config.color('text_dim'), anchor='center')
+            return
+
+        inner = pygame.Rect(map_x + 1, map_y + 1, map_w - 2, map_h - 2)
+        zoom_cfg = mc.get('zoom', 'auto')
+        fixed = None if str(zoom_cfg).lower() == 'auto' else zoom_cfg
+        try:
+            fixed = None if fixed is None else float(fixed)
+        except (TypeError, ValueError):
+            fixed = None
+        zoom, angle = self._view(lat, lon, trail_list, heading_up, max_zoom, inner, fixed)
+        z = int(math.floor(zoom + 1e-9))
+        s = 2.0 ** (zoom - z)                       # 1 <= s < 2: scale of z tiles on screen
+        car = world_px(lat, lon, z)
+        cx, cy = inner.center
+
+        old_clip = surface.get_clip()
+        surface.set_clip(inner)
+        on_map = False
+        missing = 0
+        c = None
+        if tiles is not None:
+            tiles.poll()
+            need_px = math.hypot(inner.w, inner.h) + 2 * self.MAP_MARGIN   # covers any rotation
+            c = self._map_cache
+
+            def off_px():
+                return math.hypot((c['anchor'][0] - car[0]) * s, (c['anchor'][1] - car[1]) * s)
+
+            if (c is None or c['z'] != z or c['imagery'] != tiles.imagery
+                    or c['side'] * s < need_px - 2 * self.MAP_MARGIN * 0.2
+                    or off_px() > self.MAP_MARGIN * 0.8
+                    or (c['missing'] and tiles.version != c['version']
+                        and time.monotonic() - c['t'] > 0.25)):
+                # 1. north-up tiles at whole zoom z, only as big as the screen needs at this scale
+                side = int(math.ceil(need_px / s)) + 2
+                base, n_missing = self._build_base(tiles, z, car, side)
+                c = self._map_cache = {'z': z, 'imagery': tiles.imagery, 'version': tiles.version,
+                                       'missing': n_missing, 't': time.monotonic(), 'anchor': car,
+                                       'side': side, 'base': base, 's': None, 'scaled': None,
+                                       'angle': None, 'img': None}
+            if c['s'] is None or abs(s / c['s'] - 1.0) > 0.02:
+                # 2. smooth-scale once per 2 % of zoom (the shown zoom snaps to c['s'])
+                b = c['base']
+                if b is None or s == 1.0:
+                    c['scaled'] = b
+                else:
+                    c['scaled'] = pygame.transform.smoothscale(
+                        b, (int(round(c['side'] * s)), int(round(c['side'] * s))))
+                c['s'] = s
+                c['angle'] = None
+            if c['angle'] != angle:
+                # 3. turn (cheap nearest-pixel rotate of the already-scaled image)
+                sc = c['scaled']
+                c['img'] = sc if (sc is None or angle == 0.0) else pygame.transform.rotate(sc, angle)
+                c['angle'] = angle
+                self.map_rebuilds += 1
+            s = c['s']
+            missing = c['missing']
+
+        ca, sa = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+
+        def to_screen(wx, wy):
+            """World px at zoom z -> screen, around the car (pygame rotate is CCW, y down)."""
+            dx, dy = (wx - car[0]) * s, (wy - car[1]) * s
+            return cx + dx * ca + dy * sa, cy - dx * sa + dy * ca
+
+        if c is not None and c['img'] is not None:
+            ax, ay = to_screen(*c['anchor'])
+            surface.blit(c['img'], c['img'].get_rect(center=(int(round(ax)), int(round(ay)))))
+            on_map = True
+
+        # Trail, dim to bright; dark under-stroke when it sits on imagery
+        n = len(trail_list)
+        pts_px = [to_screen(*world_px(la, lo, z)) for la, lo in trail_list]
+        for i in range(1, n):
+            t = i / n
+            thickness = 1 if t < 0.5 else 2
+            if on_map:
+                pygame.draw.line(surface, (0, 0, 0), pts_px[i - 1], pts_px[i], thickness + 2)
+                color = (int(80 + 100 * t), int(160 + 70 * t), 255)
+            else:
+                color = (int(20 + 40 * t), int(40 + 120 * t), int(80 + 175 * t))
+            pygame.draw.line(surface, color, pts_px[i - 1], pts_px[i], thickness)
+
+        if self.start_pos is not None:
+            sx, sy = to_screen(*world_px(self.start_pos[0], self.start_pos[1], z))
+            if on_map:
+                pygame.draw.circle(surface, (0, 0, 0), (int(sx), int(sy)), 6)
+            pygame.draw.circle(surface, config.color('best_green'), (int(sx), int(sy)), 4)
+
+        # Car: arrow along the direction of travel (dot until there is a heading)
+        if self.heading is None:
+            pygame.draw.circle(surface, (0, 60, 130), (cx, cy), 10)
+            pygame.draw.circle(surface, (0, 150, 255), (cx, cy), 6)
+            pygame.draw.circle(surface, (200, 230, 255), (cx, cy), 3)
+        else:
+            a = math.radians(self.heading - angle)       # screen angle, clockwise from up
+            def pt(r, da):
+                return (cx + r * math.sin(a + da), cy - r * math.cos(a + da))
+            arrow = [pt(13, 0.0), pt(10, math.radians(140)), pt(4, math.pi), pt(10, math.radians(-140))]
+            pygame.draw.polygon(surface, (0, 40, 90), [pt(16, 0.0), pt(13, math.radians(140)),
+                                                       pt(6, math.pi), pt(13, math.radians(-140))])
+            pygame.draw.polygon(surface, (0, 150, 255), arrow)
+            pygame.draw.polygon(surface, (200, 230, 255), arrow, 1)
+
+        surface.set_clip(old_clip)
+        pygame.draw.rect(surface, config.color('panel_border'),
+                         (map_x, map_y, map_w, map_h), 1, border_radius=8)
+
+        # Compass: N arrow in the top-right corner, turned with the map
+        nx, ny = map_x + map_w - 30, map_y + 30
+        label = config.color('text') if on_map else config.color('text_dim')
+        b = math.radians(-angle)
+        tip = (nx + 11 * math.sin(b), ny - 11 * math.cos(b))
+        tail = (nx - 7 * math.sin(b), ny + 7 * math.cos(b))
+        pygame.draw.line(surface, label, tail, tip, 2)
+        draw_text(surface, fonts, "N", int(nx + 19 * math.sin(b)), int(ny - 19 * math.cos(b)),
+                  size=11, color=label, bold=True, anchor='center')
+
+        if tiles is not None:
+            if on_map:
+                draw_text(surface, fonts, tiles.credit, map_x + 8, map_y + map_h - 16,
+                          size=11, color=config.color('text'))
+            if missing:
+                state = "MAP OFFLINE" if (tiles.offline() or not tiles.online) else "MAP LOADING"
+                draw_text(surface, fonts, state, map_x + 8, map_y + 8,
+                          size=11, color=config.color('text_dim'))
+        if n < 2:
+            draw_text(surface, fonts, "BUILDING TRAIL...", map_x + map_w // 2, map_y + 16,
+                      size=12, color=config.color('text'), anchor='center')
 
     def draw(self, surface, data, fonts, page_idx=0, page_total=1):
         W, H = surface.get_size()
@@ -622,116 +903,7 @@ class GPSScreen:
         pygame.draw.rect(surface, config.color('panel_border'),
                         (map_x, map_y, map_w, map_h), 1, border_radius=8)
 
-        # Padding inside the map box
-        pad = 20
-        draw_x = map_x + pad
-        draw_y = map_y + pad
-        draw_w = map_w - pad * 2
-        draw_h = map_h - pad * 2
-
-        if len(self.trail) >= 2:
-            trail_list = list(self.trail)
-
-            # Include start position in bounds so it's always visible
-            all_points = trail_list[:]
-            if self.start_pos is not None:
-                all_points.append(self.start_pos)
-
-            # Find bounds
-            lats = [p[0] for p in all_points]
-            lons = [p[1] for p in all_points]
-            min_lat, max_lat = min(lats), max(lats)
-            min_lon, max_lon = min(lons), max(lons)
-
-            # Add margin so the dot isn't right on the edge
-            lat_range = max_lat - min_lat
-            lon_range = max_lon - min_lon
-
-            # Minimum range so early samples don't produce a giant dot
-            if lat_range < 0.0001:
-                lat_range = 0.0001
-                mid = (max_lat + min_lat) / 2
-                min_lat = mid - lat_range / 2
-                max_lat = mid + lat_range / 2
-            if lon_range < 0.0001:
-                lon_range = 0.0001
-                mid = (max_lon + min_lon) / 2
-                min_lon = mid - lon_range / 2
-                max_lon = mid + lon_range / 2
-
-            # Margin (10% each side)
-            margin = 0.1
-            min_lat -= lat_range * margin
-            max_lat += lat_range * margin
-            min_lon -= lon_range * margin
-            max_lon += lon_range * margin
-            lat_range = max_lat - min_lat
-            lon_range = max_lon - min_lon
-
-            # Aspect ratio correction (latitude degrees are taller than longitude)
-            # cos(lat) corrects for map projection
-            mid_lat_rad = math.radians((min_lat + max_lat) / 2)
-            lon_scale = math.cos(mid_lat_rad)
-
-            # Scale to fit draw area while maintaining aspect ratio
-            geo_w = lon_range * lon_scale
-            geo_h = lat_range
-            scale_x = draw_w / geo_w if geo_w > 0 else 1
-            scale_y = draw_h / geo_h if geo_h > 0 else 1
-            scale = min(scale_x, scale_y)
-
-            # Center the track in the draw area
-            rendered_w = geo_w * scale
-            rendered_h = geo_h * scale
-            offset_x = draw_x + (draw_w - rendered_w) / 2
-            offset_y = draw_y + (draw_h - rendered_h) / 2
-
-            def geo_to_px(la, lo):
-                px = offset_x + (lo - min_lon) * lon_scale * scale
-                py = offset_y + rendered_h - (la - min_lat) * scale  # Y flipped
-                return int(px), int(py)
-
-            # Draw trail with fading color
-            for i in range(1, len(trail_list)):
-                # Fade from dim to bright
-                t = i / len(trail_list)
-                r = int(20 + 40 * t)
-                g = int(40 + 120 * t)
-                b = int(80 + 175 * t)
-                p1 = geo_to_px(trail_list[i-1][0], trail_list[i-1][1])
-                p2 = geo_to_px(trail_list[i][0], trail_list[i][1])
-                # Only draw if points are within the map area
-                if (map_x <= p1[0] <= map_x + map_w and map_x <= p2[0] <= map_x + map_w and
-                    map_y <= p1[1] <= map_y + map_h and map_y <= p2[1] <= map_y + map_h):
-                    thickness = 1 if t < 0.5 else 2
-                    pygame.draw.line(surface, (r, g, b), p1, p2, thickness)
-
-            # Current position dot (glow effect)
-            cx, cy = geo_to_px(lat, lon)
-            if map_x <= cx <= map_x + map_w and map_y <= cy <= map_y + map_h:
-                pygame.draw.circle(surface, (0, 60, 130), (cx, cy), 10)
-                pygame.draw.circle(surface, (0, 150, 255), (cx, cy), 6)
-                pygame.draw.circle(surface, (200, 230, 255), (cx, cy), 3)
-
-            # Start position marker (small green dot, pinned to first GPS fix)
-            if self.start_pos is not None:
-                sx, sy = geo_to_px(self.start_pos[0], self.start_pos[1])
-                if map_x <= sx <= map_x + map_w and map_y <= sy <= map_y + map_h:
-                    pygame.draw.circle(surface, config.color('best_green'), (sx, sy), 4)
-
-            # Compass: N arrow in top-right corner of map
-            nx, ny = map_x + map_w - 18, map_y + 18
-            draw_text(surface, fonts, "N", nx, ny, size=11,
-                      color=config.color('text_dim'), bold=True, anchor='center')
-            pygame.draw.line(surface, config.color('text_dim'),
-                           (nx, ny + 7), (nx, ny + 16), 1)
-
-        else:
-            # No trail yet
-            msg = "WAITING FOR GPS..." if lat == 0.0 else "BUILDING TRAIL..."
-            draw_text(surface, fonts, msg,
-                     map_x + map_w // 2, map_y + map_h // 2,
-                     size=16, color=config.color('text_dim'), anchor='center')
+        self._draw_map(surface, fonts, lat, lon, (map_x, map_y, map_w, map_h))
 
         draw_page_dots(surface, W // 2, H - 10, page_total, page_idx)
 
@@ -1571,454 +1743,486 @@ def set_enabled_screen_ids(ids):
 # ============================================================
 
 class SettingsScreen:
+    """Settings, built for a push-rotate knob first, then touch and keyboard.
+
+    Two levels: a menu of pages, then the rows of one page. Turn/Up/Down moves the focus;
+    push/Enter selects. A number or choice row opens edit mode: turning changes the value,
+    push keeps it, hold/Esc puts the old value back. Risky actions (flash, reset, restart,
+    close log) need a second push within CONFIRM_S. Every change is saved at once, so there is
+    no Save button to forget. Hold/Esc goes up a level, and from the menu back to the dash.
+    """
     NAME = "Settings"
     DESC = "Configuration"
 
-    def __init__(self, app=None):
-        self.app = app  # Reference to app for rebuild_screens
-        self.page_names = list(SETTINGS_PAGES.keys()) + ['Screens', 'Update']
-        self.current_page = 0
-        self.selected_row = 0
-        self.scroll_offset = 0  # Scroll for pages with many rows
-        self.dirty = False
-        self.touch_regions = []
-        self.updater = Updater()
+    CONFIRM_S = 4.0
+    HEADER_H = 54
+    FOOTER_H = 34
+    ROW_H = 56
+    ROW_GAP = 6
 
-    def handle_event(self, event):
-        if event.type == pygame.MOUSEBUTTONDOWN:
-            mx, my = event.pos
-            for region in self.touch_regions:
-                if region['rect'].collidepoint(mx, my):
-                    self._handle_action(region['action'], region.get('data'))
-                    return True
-            # Scroll by touch on the row area (drag up/down)
-        
-        if event.type == pygame.MOUSEWHEEL:
-            # Mouse wheel scrolling
-            max_rows = self._get_row_count()
-            self.scroll_offset = max(0, self.scroll_offset - event.y)
+    UPDATE_BUTTONS = [
+        ('flash_logger', 'Flash logger firmware', 'stm32flash over the Pi UART', True),
+        ('git_pull', 'Update Pi software', 'git pull from GitHub', False),
+        ('restart_app', 'Restart dash app', 'apply an update', True),
+    ]
+    LOGGER_ACTIONS = ('log_new', 'log_close', 'log_mark')
+
+    def __init__(self, app=None):
+        self.app = app
+        self.page_names = list(SETTINGS_PAGES.keys()) + ['Screens', 'Logger & WiFi', 'Update']
+        self.page = None            # None = menu, else a page name
+        self.focus = 0
+        self.scroll = 0
+        self.editing = None         # (section, key, value before edit) while a value is open
+        self.armed = None           # (row id, time) for a confirm-twice action
+        self.touch_regions = []
+        self.touch_scroll = None    # (start y, start scroll) while dragging the list
+        self.flash = ''             # one-line feedback for the footer
+        self.flash_time = 0.0
+        self.updater = Updater()
+        self.transfer = TransferManager()
+
+    # ── rows ─────────────────────────────────────────────────────────
+    def _rows(self):
+        if self.page is None:
+            rows = [{'id': ('page', p), 'kind': 'page', 'label': p, 'sub': self._page_hint(p)}
+                    for p in self.page_names]
+            rows.append({'id': ('reset',), 'kind': 'action', 'action': 'reset', 'confirm': True,
+                         'label': 'Reset all settings', 'sub': 'back to the defaults'})
+            rows.append({'id': ('exit',), 'kind': 'action', 'action': 'exit',
+                         'label': 'Back to dash', 'sub': ''})
+            return rows
+        rows = [{'id': ('up',), 'kind': 'action', 'action': 'up', 'label': '‹  Back', 'sub': ''}]
+        if self.page in SETTINGS_PAGES:
+            for section, key, name, typ, vmin, vmax, step in SETTINGS_PAGES[self.page]:
+                rows.append({'id': ('value', section, key), 'kind': 'value', 'label': name,
+                             'section': section, 'key': key, 'type': typ,
+                             'min': vmin, 'max': vmax, 'step': step})
+        elif self.page == 'Screens':
+            enabled = get_enabled_screen_ids()
+            for sid, cls in SCREEN_REGISTRY:
+                rows.append({'id': ('screen', sid), 'kind': 'toggle', 'label': cls.NAME,
+                             'sub': cls.DESC, 'on': sid in enabled, 'screen': sid})
+        elif self.page == 'Update':
+            for action, label, sub, confirm in self.UPDATE_BUTTONS:
+                rows.append({'id': ('do', action), 'kind': 'action', 'action': action,
+                             'confirm': confirm, 'label': label, 'sub': sub})
+        elif self.page == 'Logger & WiFi':
+            rows += [
+                {'id': ('do', 'log_new'), 'kind': 'action', 'action': 'log_new', 'confirm': False,
+                 'label': 'New log file', 'sub': 'close this log, start the next'},
+                {'id': ('do', 'log_mark'), 'kind': 'action', 'action': 'log_mark', 'confirm': False,
+                 'label': 'Mark event', 'sub': 'drop a marker into the log'},
+                {'id': ('do', 'log_close'), 'kind': 'action', 'action': 'log_close', 'confirm': True,
+                 'label': 'Close log', 'sub': 'stop logging (offload: USB-C or RS-422)'},
+            ]
+            for name in self.transfer.saved_networks():
+                rows.append({'id': ('wifi', name), 'kind': 'action', 'action': 'wifi_up',
+                             'data': name, 'confirm': False, 'label': f'WiFi: {name}',
+                             'sub': 'connect'})
+            rows.append({'id': ('do', 'wifi_down'), 'kind': 'action', 'action': 'wifi_down',
+                         'confirm': False, 'label': 'WiFi off', 'sub': ''})
+        return rows
+
+    @staticmethod
+    def _page_hint(p):
+        return {'Engine': 'RPM limits and shift lights', 'Warnings': 'coolant and oil limits',
+                'Display': 'brightness, touch, units', 'Data': 'data source and serial port',
+                'Driver': 'driver and event (sent to the logger)', 'Screens': 'which dash screens show',
+                'Logger & WiFi': 'log files, markers, WiFi', 'Update': 'flash logger, update, restart',
+                }.get(p, '')
+
+    @staticmethod
+    def _selectable(row):
+        return row['kind'] != 'info'
+
+    # ── compatibility with the app and older callers ─────────────────
+    @property
+    def current_page(self):
+        return self.page_names.index(self.page) if self.page in self.page_names else -1
+
+    @current_page.setter
+    def current_page(self, idx):
+        self.open_page(self.page_names[idx] if 0 <= idx < len(self.page_names) else None)
+
+    @property
+    def selected_row(self):
+        return self.focus
+
+    @selected_row.setter
+    def selected_row(self, i):
+        self.focus = i
+
+    def open_page(self, name):
+        self.page = name
+        self.editing = None
+        self.armed = None
+        self.scroll = 0
+        self.focus = 1 if name is not None else 0     # skip "Back" when entering a page
+
+    def reset_view(self):
+        """Called when the app opens settings: start at the menu."""
+        self.open_page(None)
+
+    # ── actions ──────────────────────────────────────────────────────
+    def handle_action(self, action, extra=None):
+        """Returns False when the action should go to the app (leave settings)."""
+        rows = self._rows()
+        if not rows:
+            return True
+        self.focus = max(0, min(self.focus, len(rows) - 1))
+        row = rows[self.focus]
+
+        if self.editing is not None:
+            if action in ('next', 'right'):
+                self._adjust(row, +1)
+            elif action in ('prev', 'left'):
+                self._adjust(row, -1)
+            elif action == 'select':
+                self._finish_edit(keep=True)
+            elif action == 'back':
+                self._finish_edit(keep=False)
             return True
 
-        if event.type == pygame.KEYDOWN:
-            mods = pygame.key.get_mods()
-            max_rows = self._get_row_count()
-
-            # ── Page navigation: LEFT/RIGHT arrows switch tabs ──
-            if event.key == pygame.K_LEFT and (mods & pygame.KMOD_SHIFT):
-                self.current_page = (self.current_page - 1) % len(self.page_names)
-                self.selected_row = 0
-                self.scroll_offset = 0
-                return True
-            elif event.key == pygame.K_RIGHT and (mods & pygame.KMOD_SHIFT):
-                self.current_page = (self.current_page + 1) % len(self.page_names)
-                self.selected_row = 0
-                self.scroll_offset = 0
-                return True
-            elif event.key == pygame.K_TAB:
-                direction = -1 if (mods & pygame.KMOD_SHIFT) else 1
-                self.current_page = (self.current_page + direction) % len(self.page_names)
-                self.selected_row = 0
-                self.scroll_offset = 0
-                return True
-
-            # ── Row navigation: UP/DOWN ──
-            elif event.key == pygame.K_UP:
-                self.selected_row = (self.selected_row - 1) % max_rows
-                self._ensure_visible()
-                return True
-            elif event.key == pygame.K_DOWN:
-                self.selected_row = (self.selected_row + 1) % max_rows
-                self._ensure_visible()
-                return True
-
-            # ── Value adjust: LEFT/RIGHT or RETURN/BACKSPACE ──
-            elif event.key == pygame.K_RIGHT:
-                self._adjust_current(1)
-                return True
-            elif event.key == pygame.K_LEFT:
-                self._adjust_current(-1)
-                return True
-            elif event.key == pygame.K_RETURN:
-                self._activate_current()
-                return True
-            elif event.key == pygame.K_BACKSPACE:
-                self._adjust_current(-1)
-                return True
-
-            # ── Quick actions ──
-            elif event.key == pygame.K_s and (mods & pygame.KMOD_CTRL):
+        if action in ('next', 'prev'):
+            step = 1 if action == 'next' else -1
+            self.focus = (self.focus + step) % len(rows)
+            self.armed = None
+            return True
+        if action in ('left', 'right'):
+            if row['kind'] == 'value':                 # keyboard shortcut: adjust without edit mode
+                self._adjust(row, +1 if action == 'right' else -1)
                 config.save()
-                self.dirty = False
+            return True
+        if action == 'select':
+            self._activate(row)
+            return True
+        if action == 'back':
+            if self.page is not None:
+                self.open_page(None)
                 return True
+            return False                                # leave settings
+        return action not in ('home', 'goto', 'quit', 'settings')
 
-            # ── Exit settings: Q goes back to dash ──
-            elif event.key == pygame.K_q:
-                if self.app:
-                    self.app.current_screen = 0
-                return True
+    def _activate(self, row):
+        kind = row['kind']
+        if kind == 'page':
+            self.open_page(row['id'][1])
+        elif kind == 'toggle':
+            self._toggle_screen(row['screen'])
+        elif kind == 'value':
+            if row['type'] == 'bool':
+                config.set(row['section'], row['key'], not config.get(row['section'], row['key']))
+                config.save()
+                self._note(f"{row['label']}: {'on' if config.get(row['section'], row['key']) else 'off'}")
+            else:
+                self.editing = (row['section'], row['key'], config.get(row['section'], row['key']))
+        elif kind == 'action':
+            if row.get('confirm'):
+                now = time.time()
+                if not (self.armed and self.armed[0] == row['id'] and now - self.armed[1] < self.CONFIRM_S):
+                    self.armed = (row['id'], now)
+                    return
+            self.armed = None
+            self._run(row['action'], row.get('data'))
 
-        return False
-
-    def _ensure_visible(self):
-        """Auto-scroll so the selected row is visible"""
-        # visible_rows is roughly how many fit (480 - tab bar - title - dots)
-        visible_rows = 7
-        if self.selected_row < self.scroll_offset:
-            self.scroll_offset = self.selected_row
-        elif self.selected_row >= self.scroll_offset + visible_rows:
-            self.scroll_offset = self.selected_row - visible_rows + 1
-
-    def _get_row_count(self):
-        if self.page_names[self.current_page] == 'Screens':
-            return len(SCREEN_REGISTRY)
-        if self.page_names[self.current_page] == 'Update':
-            return 4  # Flash, Reset STM32, Git Pull, Restart
-        return len(SETTINGS_PAGES.get(self.page_names[self.current_page], []))
-
-    def _handle_action(self, action, data=None):
-        if action == 'tab':
-            self.current_page = data
-            self.selected_row = 0
-            self.scroll_offset = 0
-        elif action == 'toggle_screen':
-            self._toggle_screen(data)
-        elif action == 'inc':
-            self._adjust_value(data, 1)
-        elif action == 'dec':
-            self._adjust_value(data, -1)
-        elif action == 'save':
-            config.save()
-            self.dirty = False
+    def _run(self, action, data=None):
+        if action == 'up':
+            self.open_page(None)
+        elif action == 'exit':
+            if self.app:
+                self.app.leave_settings()
         elif action == 'reset':
             config.reset()
-            self.dirty = True
+            config.save()
             if self.app:
                 self.app.rebuild_screens()
-        elif action == 'flash_stm32':
-            uart_thread = self.app.can_thread if self.app else None
-            self.updater.flash_stm32(uart_thread=uart_thread)
-        elif action == 'reset_stm32':
-            self.updater.reset_stm32_action()
+            self._note('Settings reset to defaults')
+        elif action == 'flash_logger':
+            self.updater.flash_logger(self._link())
+        elif action in self.LOGGER_ACTIONS:
+            self._logger_action(action)
         elif action == 'git_pull':
             self.updater.update_pi_software()
         elif action == 'restart_app':
             if self.app:
                 self.app.shutdown()
             self.updater.restart_app()
+        elif action == 'wifi_up':
+            self.transfer.wifi_up(data)
+        elif action == 'wifi_down':
+            self.transfer.wifi_down()
+
+    def _finish_edit(self, keep):
+        section, key, old = self.editing
+        if not keep:
+            config.set(section, key, old)
+        config.save()
+        self.editing = None
+
+    def _adjust(self, row, direction):
+        section, key, typ = row['section'], row['key'], row['type']
+        current = config.get(section, key)
+        if typ == 'int':
+            config.set(section, key, max(row['min'], min(row['max'], current + row['step'] * direction)))
+        elif typ == 'float':
+            config.set(section, key, max(row['min'], min(row['max'],
+                                                         round(current + row['step'] * direction, 2))))
+        elif typ == 'bool':
+            config.set(section, key, not current)
+        elif typ == 'choice':
+            choices = SETTING_CHOICES.get((section, key), [])
+            if choices:
+                idx = choices.index(current) if current in choices else 0
+                config.set(section, key, choices[(idx + direction) % len(choices)])
 
     def _toggle_screen(self, screen_id):
         enabled = get_enabled_screen_ids()
         if screen_id in enabled:
-            if len(enabled) > 1:  # Don't disable the last screen
+            if len(enabled) > 1:            # keep at least one dash screen
                 enabled.remove(screen_id)
+            else:
+                self._note('At least one screen has to stay on')
         else:
             enabled.append(screen_id)
         set_enabled_screen_ids(enabled)
-        self.dirty = True
+        config.save()
         if self.app:
-            self.app.rebuild_screens()
+            self.app.rebuild_screens(stay_in_settings=True)
 
-    def _activate_current(self):
-        """ENTER key — toggle/activate the selected row."""
-        page = self.page_names[self.current_page]
-        if page == 'Screens':
-            if self.selected_row < len(SCREEN_REGISTRY):
-                self._toggle_screen(SCREEN_REGISTRY[self.selected_row][0])
-        elif page == 'Update':
-            actions = ['flash_stm32', 'reset_stm32', 'git_pull', 'restart_app']
-            if self.selected_row < len(actions):
-                self._handle_action(actions[self.selected_row])
-        else:
-            self._adjust_current(1)
+    def _link(self):
+        """The running LoggerLink, or None (simulation / CSV mode)."""
+        t = getattr(self.app, 'can_thread', None) if self.app else None
+        return t if hasattr(t, 'send_command') else None
 
-    def _adjust_current(self, direction):
-        page = self.page_names[self.current_page]
-        if page == 'Screens':
-            if self.selected_row < len(SCREEN_REGISTRY):
-                self._toggle_screen(SCREEN_REGISTRY[self.selected_row][0])
-        elif page == 'Update':
-            pass  # Update buttons don't have inc/dec, use ENTER
-        else:
-            items = SETTINGS_PAGES.get(page, [])
-            if self.selected_row < len(items):
-                self._adjust_value(self.selected_row, direction)
-
-    def _adjust_value(self, row_idx, direction):
-        page_name = self.page_names[self.current_page]
-        if page_name == 'Screens':
+    def _logger_action(self, action):
+        link = self._link()
+        if link is None:
+            self._note('Logger link off (simulate on, or protocol csv)')
             return
-        items = SETTINGS_PAGES.get(page_name, [])
-        if row_idx >= len(items):
+        if action == 'log_new':
+            link.command_async('New file', link.new_file)
+        elif action == 'log_close':
+            link.command_async('Close log', link.close_file)
+        elif action == 'log_mark':
+            link.command_async('Mark', link.mark, 'DASH')
+
+    def _note(self, text):
+        self.flash, self.flash_time = text, time.time()
+
+    # ── touch ────────────────────────────────────────────────────────
+    def handle_touch(self, kind, pos):
+        """kind: 'down', 'up' (a tap), 'drag'. pos is in canvas coordinates."""
+        if kind == 'down':
+            self.touch_scroll = (pos[1], self.scroll)
             return
-        section, key, name, typ, vmin, vmax, step = items[row_idx]
-        current = config.get(section, key)
+        if kind == 'drag' and self.touch_scroll is not None:
+            y0, s0 = self.touch_scroll
+            self.scroll = max(0, s0 - int((pos[1] - y0) / (self.ROW_H + self.ROW_GAP)))
+            return
+        if kind == 'up':
+            moved = self.touch_scroll is not None and abs(pos[1] - self.touch_scroll[0]) > 20
+            self.touch_scroll = None
+            if moved:
+                return
+            for region in self.touch_regions:
+                if region['rect'].collidepoint(pos):
+                    self._touch_region(region)
+                    return
 
-        if typ == 'int':
-            new_val = max(vmin, min(vmax, current + step * direction))
-            config.set(section, key, new_val)
-            self.dirty = True
-        elif typ == 'float':
-            new_val = max(vmin, min(vmax, round(current + step * direction, 2)))
-            config.set(section, key, new_val)
-            self.dirty = True
-        elif typ == 'bool':
-            config.set(section, key, not current)
-            self.dirty = True
-        elif typ == 'choice':
-            choices = SETTING_CHOICES.get((section, key), [])
-            if choices:
-                try:
-                    idx = choices.index(current)
-                except ValueError:
-                    idx = 0
-                config.set(section, key, choices[(idx + direction) % len(choices)])
-                self.dirty = True
+    def _touch_region(self, region):
+        what = region['what']
+        if what == 'back':
+            if self.editing is not None:
+                self._finish_edit(keep=True)
+            elif not self.handle_action('back') and self.app:
+                self.app.leave_settings()
+        elif what == 'row':
+            if self.editing is not None and region['index'] != self.focus:
+                self._finish_edit(keep=True)
+            if self.focus != region['index']:
+                self.armed = None
+            self.focus = region['index']
+            self.handle_action('select')
+        elif what in ('dec', 'inc'):
+            self.handle_action('prev' if what == 'dec' else 'next')
+        elif what == 'ok':
+            self.handle_action('select')
 
+    # ── drawing ──────────────────────────────────────────────────────
     def draw(self, surface, data, fonts, page_idx=0, page_total=1):
         W, H = surface.get_size()
         surface.fill(config.color('bg'))
         self.touch_regions = []
+        rows = self._rows()
+        self.focus = max(0, min(self.focus, len(rows) - 1))
+        if self.armed and time.time() - self.armed[1] >= self.CONFIRM_S:
+            self.armed = None
 
-        # Title bar
-        draw_rounded_rect(surface, (0, 0, W, 44), config.color('panel'), radius=0)
-        draw_text(surface, fonts, "SETTINGS", 16, 12, size=18,
-                  color=config.color('text'), bold=True)
+        self._draw_header(surface, fonts, W)
+        top = self.HEADER_H + 8
+        bottom = H - self.FOOTER_H - 4
+        status = self._page_status()
+        if status:
+            text, color = status
+            draw_rounded_rect(surface, (10, top, W - 20, 34), config.color('panel'), radius=6)
+            draw_text(surface, fonts, text[:62], 22, top + 17, size=16, color=color, bold=True,
+                      anchor='midleft')
+            top += 42
 
-        if self.dirty:
-            draw_text(surface, fonts, "* UNSAVED", W // 2, 13, size=13,
-                      color=config.color('warning_red'), anchor='midtop')
+        visible = max(1, (bottom - top + self.ROW_GAP) // (self.ROW_H + self.ROW_GAP))
+        if self.focus < self.scroll:
+            self.scroll = self.focus
+        elif self.focus >= self.scroll + visible:
+            self.scroll = self.focus - visible + 1
+        self.scroll = max(0, min(self.scroll, max(0, len(rows) - visible)))
 
-        # Save / Reset
-        save_x = W - 140
-        save_color = config.color('accent') if self.dirty else config.color('text_dim')
-        draw_rounded_rect(surface, (save_x, 6, 60, 30), config.color('bar_bg'), radius=6)
-        draw_text(surface, fonts, "SAVE", save_x + 30, 21, size=14,
-                  color=save_color, bold=True, anchor='center')
-        self.touch_regions.append({'rect': pygame.Rect(save_x, 6, 60, 30), 'action': 'save'})
+        y = top
+        for i in range(self.scroll, min(len(rows), self.scroll + visible)):
+            self._draw_row(surface, fonts, W, y, i, rows[i])
+            y += self.ROW_H + self.ROW_GAP
+        self._draw_scrollbar(surface, W, top, bottom, len(rows), visible)
+        self._draw_footer(surface, fonts, W, H)
 
-        reset_x = W - 70
-        draw_rounded_rect(surface, (reset_x, 6, 60, 30), config.color('bar_bg'), radius=6)
-        draw_text(surface, fonts, "RESET", reset_x + 30, 21, size=14,
-                  color=config.color('text_dim'), anchor='center')
-        self.touch_regions.append({'rect': pygame.Rect(reset_x, 6, 60, 30), 'action': 'reset'})
+    def _draw_header(self, surface, fonts, W):
+        draw_rounded_rect(surface, (0, 0, W, self.HEADER_H), config.color('panel'), radius=0)
+        # Touch back button (big enough for a gloved finger on a 5" panel)
+        draw_rounded_rect(surface, (6, 6, 96, self.HEADER_H - 12), config.color('bar_bg'), radius=8)
+        draw_text(surface, fonts, '‹ BACK', 54, self.HEADER_H // 2, size=18,
+                  color=config.color('text'), bold=True, anchor='center')
+        self.touch_regions.append({'rect': pygame.Rect(0, 0, 110, self.HEADER_H), 'what': 'back'})
+        title = 'SETTINGS' if self.page is None else f'SETTINGS  ›  {self.page.upper()}'
+        draw_text(surface, fonts, title, 120, self.HEADER_H // 2, size=22,
+                  color=config.color('text'), bold=True, anchor='midleft')
 
-        # Tab bar
-        tab_y, tab_h = 48, 32
-        tab_w = W // len(self.page_names)
-        for i, name in enumerate(self.page_names):
-            tx = i * tab_w
-            is_active = (i == self.current_page)
-            if is_active:
-                draw_rounded_rect(surface, (tx + 2, tab_y, tab_w - 4, tab_h),
-                                 config.color('panel_border'), radius=4)
-            color = config.color('text') if is_active else config.color('text_dim')
-            draw_text(surface, fonts, name, tx + tab_w // 2, tab_y + tab_h // 2,
-                      size=12, color=color, bold=is_active, anchor='center')
-            self.touch_regions.append({
-                'rect': pygame.Rect(tx, tab_y, tab_w, tab_h), 'action': 'tab', 'data': i
-            })
+    def _page_status(self):
+        """(text, color) shown above the rows on pages that report something live."""
+        if self.page == 'Logger & WiFi':
+            link = self._link()
+            if link is None:
+                return 'Logger: link off (simulate on or protocol csv)', config.color('text_dim')
+            if not link.connected:
+                return f'Logger: not connected ({link.port})', config.color('warning_red')
+            problems = stat_problems(link.stat)
+            if problems:
+                return 'Logger: ' + ', '.join(problems), config.color('rpm_yellow')
+            return 'Logger: ' + stat_summary(link.stat), config.color('best_green')
+        if self.page == 'Update':
+            s = self.updater.status
+            bad = 'ERROR' in s or 'FAILED' in s or 'refused' in s
+            return s, (config.color('warning_red') if bad else config.color('text'))
+        return None
 
-        row_start = tab_y + tab_h + 12
-        row_h, row_gap = 48, 4
+    def _value_text(self, row):
+        current = config.get(row['section'], row['key'])
+        if row['type'] == 'bool':
+            return ('ON' if current else 'OFF'), (config.color('best_green') if current
+                                                 else config.color('text_dim'))
+        return str(current), config.color('accent')
 
-        if self.page_names[self.current_page] == 'Screens':
-            self._draw_screens_page(surface, fonts, W, H, row_start, row_h, row_gap)
-        elif self.page_names[self.current_page] == 'Update':
-            self._draw_update_page(surface, fonts, W, H, row_start, row_h, row_gap)
+    def _draw_row(self, surface, fonts, W, y, i, row):
+        x, w, h = 10, W - 30, self.ROW_H
+        focused = (i == self.focus)
+        editing = focused and self.editing is not None
+        armed = focused and self.armed is not None and self.armed[0] == row['id']
+        bg = config.color('panel_border') if focused else config.color('panel')
+        if armed:
+            bg = config.color('warning_bg')
+        draw_rounded_rect(surface, (x, y, w, h), bg, radius=8)
+        if focused:                                    # focus ring + bar, visible at a glance
+            ring = config.color('warning_red') if armed else config.color('accent')
+            pygame.draw.rect(surface, ring, (x, y, w, h), width=2, border_radius=8)
+            draw_rounded_rect(surface, (x, y + 6, 6, h - 12), ring, radius=3)
+        self.touch_regions.append({'rect': pygame.Rect(x, y, w, h), 'what': 'row', 'index': i})
+
+        label_color = config.color('text')
+        has_sub = bool(row.get('sub'))
+        ly = y + (18 if has_sub else h // 2)
+        draw_text(surface, fonts, row['label'], x + 20, ly, size=20, color=label_color,
+                  bold=focused, anchor='midleft')
+        if has_sub:
+            draw_text(surface, fonts, row['sub'], x + 20, y + 41, size=14,
+                      color=config.color('text_dim'), anchor='midleft')
+
+        right = x + w - 16
+        kind = row['kind']
+        if kind == 'page':
+            draw_text(surface, fonts, '›', right, y + h // 2, size=28,
+                      color=config.color('text_dim'), bold=True, anchor='midright')
+        elif kind == 'toggle':
+            self._draw_switch(surface, right - 60, y + h // 2, row['on'])
+        elif kind == 'value':
+            text, color = self._value_text(row)
+            if editing:
+                # Big touch targets while editing: [-] value [+] [OK]
+                bw = 58
+                ok_x = right - bw
+                inc_x = ok_x - bw - 8
+                val_r = inc_x - 12
+                dec_x = val_r - 150 - bw
+                for bx, label, what in ((dec_x, '−', 'dec'), (inc_x, '+', 'inc'), (ok_x, 'OK', 'ok')):
+                    draw_rounded_rect(surface, (bx, y + 6, bw, h - 12),
+                                      config.color('accent') if what == 'ok' else config.color('bar_bg'),
+                                      radius=8)
+                    draw_text(surface, fonts, label, bx + bw // 2, y + h // 2, size=24 if what != 'ok' else 18,
+                              color=(255, 255, 255), bold=True, anchor='center')
+                    self.touch_regions.insert(0, {'rect': pygame.Rect(bx, y + 6, bw, h - 12), 'what': what})
+                draw_text(surface, fonts, text, val_r, y + h // 2, size=26, color=color, bold=True,
+                          anchor='midright')
+            else:
+                draw_text(surface, fonts, text, right, y + h // 2, size=24, color=color, bold=True,
+                          anchor='midright')
+        elif kind == 'action':
+            if armed:
+                draw_text(surface, fonts, 'PUSH AGAIN TO CONFIRM', right, y + h // 2, size=16,
+                          color=config.color('warning_red'), bold=True, anchor='midright')
+            elif row['action'] not in ('up', 'exit'):
+                busy = (self.updater.busy if row['action'] in ('flash_logger', 'git_pull')
+                        else self.transfer.busy if row['action'] in ('wifi_up', 'wifi_down') else False)
+                draw_text(surface, fonts, 'WORKING...' if busy else 'PUSH', right, y + h // 2, size=16,
+                          color=config.color('text_dim'), bold=True, anchor='midright')
+
+    @staticmethod
+    def _draw_switch(surface, x, cy, on):
+        w, h = 56, 30
+        color = config.color('best_green') if on else config.color('bar_bg')
+        draw_rounded_rect(surface, (x, cy - h // 2, w, h), color, radius=h // 2)
+        knob_x = x + w - h // 2 if on else x + h // 2
+        pygame.draw.circle(surface, (255, 255, 255) if on else config.color('text_dim'),
+                           (knob_x, cy), h // 2 - 3)
+
+    def _draw_scrollbar(self, surface, W, top, bottom, total, visible):
+        if total <= visible:
+            return
+        track = bottom - top
+        bar_h = max(30, track * visible // total)
+        bar_y = top + (track - bar_h) * self.scroll // max(1, total - visible)
+        pygame.draw.rect(surface, config.color('bar_bg'), (W - 14, top, 6, track), border_radius=3)
+        pygame.draw.rect(surface, config.color('text_dim'), (W - 14, bar_y, 6, bar_h), border_radius=3)
+
+    def _draw_footer(self, surface, fonts, W, H):
+        y = H - self.FOOTER_H
+        draw_rounded_rect(surface, (0, y, W, self.FOOTER_H), config.color('panel'), radius=0)
+        msg, color = '', config.color('text_dim')
+        link = self._link()
+        if self.flash and time.time() - self.flash_time < 4.0:
+            msg, color = self.flash, config.color('text')
+        elif self.page == 'Logger & WiFi' and link is not None and link.last_command:
+            msg = link.last_command
+            bad = 'refused' in msg or 'no reply' in msg
+            color = config.color('warning_red') if bad else config.color('text')
+        elif self.page == 'Logger & WiFi' and self.transfer.status not in ('', 'Ready'):
+            msg, color = self.transfer.status, config.color('text')
+        if msg:
+            draw_text(surface, fonts, msg[:70], 14, y + self.FOOTER_H // 2, size=15, color=color,
+                      anchor='midleft')
         else:
-            self._draw_settings_page(surface, fonts, W, H, row_start, row_h, row_gap)
-
-        draw_page_dots(surface, W // 2, H - 10, page_total, page_idx)
-
-    def _draw_screens_page(self, surface, fonts, W, H, row_start, row_h, row_gap):
-        """Draw screen toggle list with scrolling"""
-        enabled = get_enabled_screen_ids()
-        total = len(SCREEN_REGISTRY)
-
-        # Use compact rows to fit more
-        row_h = 40
-        row_gap = 3
-        max_visible_y = H - 30
-
-        # Clamp scroll offset
-        self.scroll_offset = max(0, min(self.scroll_offset, total - 1))
-
-        # Scroll indicator if items above
-        if self.scroll_offset > 0:
-            draw_text(surface, fonts, "^ more ^", W // 2, row_start - 2,
-                      size=10, color=config.color('text_dim'), anchor='midbottom')
-
-        drawn_any_below = False
-        for i, (screen_id, screen_cls) in enumerate(SCREEN_REGISTRY):
-            display_i = i - self.scroll_offset
-            ry = row_start + display_i * (row_h + row_gap)
-
-            # Skip rows above viewport
-            if ry + row_h < row_start:
-                continue
-            # Stop drawing below viewport, but note there are more
-            if ry > max_visible_y:
-                drawn_any_below = True
-                continue
-
-            is_sel = (i == self.selected_row)
-            is_on = screen_id in enabled
-
-            bg = config.color('panel_border') if is_sel else config.color('panel')
-            draw_rounded_rect(surface, (12, ry, W - 24, row_h), bg, radius=6)
-
-            # Toggle switch
-            tog_x, tog_y = 22, ry + row_h // 2
-            tog_w, tog_h = 36, 20
-            if is_on:
-                draw_rounded_rect(surface, (tog_x, tog_y - tog_h//2, tog_w, tog_h),
-                                 config.color('best_green'), radius=10)
-                pygame.draw.circle(surface, (255, 255, 255),
-                                 (tog_x + tog_w - tog_h//2, tog_y), tog_h//2 - 2)
+            if self.editing is not None:
+                hint = 'Turn: change    Push: keep    Hold / Esc: cancel'
             else:
-                draw_rounded_rect(surface, (tog_x, tog_y - tog_h//2, tog_w, tog_h),
-                                 config.color('bar_bg'), radius=10)
-                pygame.draw.circle(surface, config.color('text_dim'),
-                                 (tog_x + tog_h//2, tog_y), tog_h//2 - 2)
-
-            # Name and description on one line
-            name_color = config.color('text') if is_on else config.color('text_dim')
-            draw_text(surface, fonts, screen_cls.NAME, 68, ry + row_h // 2 - 8,
-                      size=15, color=name_color, bold=is_on)
-            draw_text(surface, fonts, screen_cls.DESC, 68, ry + row_h // 2 + 10,
-                      size=10, color=config.color('text_dim'))
-
-            self.touch_regions.append({
-                'rect': pygame.Rect(12, ry, W - 24, row_h),
-                'action': 'toggle_screen', 'data': screen_id
-            })
-
-        # Scroll indicator if items below
-        if drawn_any_below:
-            draw_text(surface, fonts, "v more v", W // 2, max_visible_y + 4,
-                      size=10, color=config.color('text_dim'), anchor='midtop')
-
-    def _draw_update_page(self, surface, fonts, W, H, row_start, row_h, row_gap):
-        """Draw firmware/software update buttons"""
-        buttons = [
-            ('flash_stm32',  'FLASH STM32',       'Write firmware.bin to STM32 over UART'),
-            ('reset_stm32',  'RESET STM32',        'Reset the STM32 microcontroller'),
-            ('git_pull',     'UPDATE PI SOFTWARE',  'Git pull latest code from GitHub'),
-            ('restart_app',  'RESTART DASH APP',    'Restart to apply updates'),
-        ]
-
-        busy = self.updater.busy
-
-        for i, (action, label, desc) in enumerate(buttons):
-            ry = row_start + i * (row_h + row_gap + 8)
-            is_sel = (i == self.selected_row)
-            bg = config.color('panel_border') if is_sel else config.color('panel')
-            draw_rounded_rect(surface, (12, ry, W - 24, row_h + 4), bg, radius=8)
-
-            # Button label
-            label_color = config.color('text_dim') if busy else config.color('text')
-            draw_text(surface, fonts, label, 24, ry + 10,
-                      size=16, color=label_color, bold=True)
-            # Description
-            draw_text(surface, fonts, desc, 24, ry + 32,
-                      size=11, color=config.color('text_dim'))
-
-            # Action button on right side
-            btn_w, btn_h = 80, row_h - 4
-            btn_x = W - 24 - btn_w
-            if busy:
-                btn_color = config.color('bar_bg')
-                text_color = config.color('text_dim')
-                btn_label = "..."
-            elif action == 'flash_stm32':
-                btn_color = (180, 60, 20)
-                text_color = (255, 255, 255)
-                btn_label = "FLASH"
-            elif action == 'restart_app':
-                btn_color = (20, 100, 180)
-                text_color = (255, 255, 255)
-                btn_label = "RESTART"
-            else:
-                btn_color = config.color('bar_bg')
-                text_color = config.color('accent')
-                btn_label = "RUN"
-
-            draw_rounded_rect(surface, (btn_x, ry + 4, btn_w, btn_h), btn_color, radius=6)
-            draw_text(surface, fonts, btn_label, btn_x + btn_w // 2, ry + row_h // 2,
-                      size=14, color=text_color, bold=True, anchor='center')
-
-            if not busy:
-                self.touch_regions.append({
-                    'rect': pygame.Rect(btn_x, ry + 4, btn_w, btn_h),
-                    'action': action
-                })
-
-        # Status bar at bottom
-        status_y = row_start + len(buttons) * (row_h + row_gap + 8) + 16
-        draw_rounded_rect(surface, (12, status_y, W - 24, 44), config.color('panel'), radius=8)
-        status_color = config.color('warning_red') if 'ERROR' in self.updater.status else \
-                       config.color('best_green') if 'OK' in self.updater.status or \
-                       'complete' in self.updater.status or 'Updated' in self.updater.status or \
-                       'running' in self.updater.status else config.color('text')
-        draw_text(surface, fonts, self.updater.status, W // 2, status_y + 22,
-                  size=15, color=status_color, bold=True, anchor='center')
-
-        # Spinning indicator when busy
-        if busy:
-            spinner = ['|', '/', '-', '\\']
-            spin_char = spinner[int(time.time() * 4) % 4]
-            draw_text(surface, fonts, spin_char, W - 40, status_y + 22,
-                      size=18, color=config.color('accent'), bold=True, anchor='center')
-
-    def _draw_settings_page(self, surface, fonts, W, H, row_start, row_h, row_gap):
-        """Draw normal settings rows"""
-        page_name = self.page_names[self.current_page]
-        items = SETTINGS_PAGES.get(page_name, [])
-
-        for i, (section, key, name, typ, vmin, vmax, step) in enumerate(items):
-            ry = row_start + i * (row_h + row_gap)
-            if ry + row_h > H - 30:
-                break
-
-            is_sel = (i == self.selected_row)
-            bg = config.color('panel_border') if is_sel else config.color('panel')
-            draw_rounded_rect(surface, (12, ry, W - 24, row_h), bg, radius=6)
-
-            draw_text(surface, fonts, name, 24, ry + row_h // 2,
-                      size=16, color=config.color('text'), anchor='midleft')
-
-            current = config.get(section, key)
-            if typ == 'bool':
-                val_text = "ON" if current else "OFF"
-                val_color = config.color('best_green') if current else config.color('text_dim')
-            elif typ == 'choice':
-                val_text = str(current)
-                val_color = config.color('accent')
-            else:
-                val_text = str(current)
-                val_color = config.color('text')
-
-            draw_text(surface, fonts, val_text, W // 2 + 20, ry + row_h // 2,
-                      size=18, color=val_color, bold=True, anchor='midleft')
-
-            btn_w, btn_h = 44, row_h - 8
-            dec_x = W - 24 - btn_w * 2 - 8
-            draw_rounded_rect(surface, (dec_x, ry + 4, btn_w, btn_h),
-                             config.color('bar_bg'), radius=6)
-            draw_text(surface, fonts, "<", dec_x + btn_w // 2, ry + row_h // 2,
-                      size=20, color=config.color('text'), bold=True, anchor='center')
-            self.touch_regions.append({
-                'rect': pygame.Rect(dec_x, ry + 4, btn_w, btn_h), 'action': 'dec', 'data': i
-            })
-
-            inc_x = W - 24 - btn_w
-            draw_rounded_rect(surface, (inc_x, ry + 4, btn_w, btn_h),
-                             config.color('bar_bg'), radius=6)
-            draw_text(surface, fonts, ">", inc_x + btn_w // 2, ry + row_h // 2,
-                      size=20, color=config.color('text'), bold=True, anchor='center')
-            self.touch_regions.append({
-                'rect': pygame.Rect(inc_x, ry + 4, btn_w, btn_h), 'action': 'inc', 'data': i
-            })
+                hint = 'Turn: move    Push: select    Hold / Esc: back    H: help'
+            draw_text(surface, fonts, hint, W // 2, y + self.FOOTER_H // 2, size=14,
+                      color=config.color('text_dim'), anchor='center')
 
 
 # ============================================================
@@ -2055,9 +2259,14 @@ class RaceDashApp:
                 flags = pygame.FULLSCREEN
             pygame.init()
 
-        self.screen = pygame.display.set_mode((sc['width'], sc['height']), flags)
+        # Every screen is laid out on a fixed CANVAS_W x CANVAS_H canvas. The panel can be any size:
+        # the canvas is scaled to fit it (aspect kept, letterboxed) and touch positions are mapped
+        # back. At 800x480 nothing is scaled. Fullscreen uses the panel's native resolution.
+        size = (0, 0) if (flags & pygame.FULLSCREEN) else (sc['width'], sc['height'])
+        self.screen = pygame.display.set_mode(size, flags)
         pygame.display.set_caption(sc['title'])
         pygame.mouse.set_visible(not sc['fullscreen'])
+        self._setup_canvas()
 
         self.clock = pygame.time.Clock()
         self.fonts = FontManager()
@@ -2065,7 +2274,8 @@ class RaceDashApp:
 
         # Data acquisition
         self.buffer = SignalBuffer()
-        self.can_thread = CANThread(self.buffer, simulate=config.get('data', 'simulate'))
+        # Data Logger V2 link by default; simulation or the old CSV reader per config['data']
+        self.can_thread = make_data_thread(self.buffer, config)
         self.can_thread.start()
 
         # Ensure screens config section exists
@@ -2077,17 +2287,24 @@ class RaceDashApp:
         for sid, cls in SCREEN_REGISTRY:
             self.screen_instances[sid] = cls()
 
-        # Settings screen (always available)
+        # Settings screen (opened with push / Enter / S / a 1 s touch hold, not part of the rotation)
         self.settings_screen = SettingsScreen(app=self)
+        self.in_settings = False
+        self.show_help = False
 
         # Build active screen list from config
         self.active_screens = []
         self.current_screen = 0
         self.rebuild_screens()
 
-        self.touch_start_x = None
-        self.touch_start_y = None
+        self.touch_start = None          # (x, y, time) in canvas coordinates
+        self.touch_hold_fired = False
         self.swipe_threshold = 80
+        self.hold_s = (config.get('controls', 'hold_ms') or 700) / 1000.0 + 0.3
+
+        # Dash knob on GPIO (J12 via JP34-JP36); posts the same actions as the keyboard
+        self.knob, why = open_knob(config.data)
+        print(f"# {why}")
 
         # ── Physical button on GPIO (cycle screens with gloves on) ──
         # GPIO16 (pin 36) — momentary push button to GND, internal pull-up
@@ -2108,30 +2325,92 @@ class RaceDashApp:
             self.GPIO = None
             print("# No GPIO available (PC mode) — button disabled")
 
-    def rebuild_screens(self):
-        """Rebuild the active screen list from config.
-        Called when screens are toggled in settings."""
+    # ── display canvas ──────────────────────────────────────────────
+    def _setup_canvas(self):
+        dw, dh = self.screen.get_size()
+        if (dw, dh) == (CANVAS_W, CANVAS_H):
+            self.canvas = self.screen
+            self.scale, self.offset = 1.0, (0, 0)
+            return
+        self.canvas = pygame.Surface((CANVAS_W, CANVAS_H))
+        self.scale = min(dw / CANVAS_W, dh / CANVAS_H)
+        sw, sh = int(CANVAS_W * self.scale), int(CANVAS_H * self.scale)
+        self.offset = ((dw - sw) // 2, (dh - sh) // 2)
+        print(f"# Display {dw}x{dh}: canvas {CANVAS_W}x{CANVAS_H} scaled x{self.scale:.2f}")
+
+    def _present(self):
+        if self.canvas is not self.screen:
+            sw, sh = int(CANVAS_W * self.scale), int(CANVAS_H * self.scale)
+            self.screen.fill((0, 0, 0))
+            self.screen.blit(pygame.transform.smoothscale(self.canvas, (sw, sh)), self.offset)
+        pygame.display.flip()
+
+    def _to_canvas(self, pos):
+        return (int((pos[0] - self.offset[0]) / self.scale), int((pos[1] - self.offset[1]) / self.scale))
+
+    # ── screens ─────────────────────────────────────────────────────
+    def rebuild_screens(self, stay_in_settings=False):
+        """Rebuild the dash rotation from config (settings is not part of it)."""
         enabled = get_enabled_screen_ids()
-        self.active_screens = []
-        for sid in enabled:
-            if sid in self.screen_instances:
-                self.active_screens.append(self.screen_instances[sid])
-        # Settings is always last
-        self.active_screens.append(self.settings_screen)
-        
-        # Always stay on settings when toggling (user is in settings)
-        self.current_screen = len(self.active_screens) - 1
+        self.active_screens = [self.screen_instances[sid] for sid in enabled
+                               if sid in self.screen_instances]
+        if not self.active_screens:
+            self.active_screens = [self.screen_instances[DEFAULT_ENABLED[0]]]
+        self.current_screen = min(self.current_screen, len(self.active_screens) - 1)
+        self.in_settings = self.in_settings if stay_in_settings else False
+
+    def open_settings(self):
+        self.settings_screen.reset_view()
+        self.in_settings = True
+
+    def leave_settings(self):
+        self.in_settings = False
+
+    def _step_screen(self, step):
+        self.current_screen = (self.current_screen + step) % len(self.active_screens)
+
+    # ── input ───────────────────────────────────────────────────────
+    def _on_action(self, action, extra):
+        if action == 'quit':
+            self.running = False
+            return
+        if self.show_help:                       # any action closes the help overlay
+            self.show_help = False
+            if action in ('help', 'back', 'select'):
+                return
+        if action == 'help':
+            self.show_help = True
+            return
+        if self.in_settings and self.settings_screen.handle_action(action, extra):
+            return
+        if self.in_settings and action == 'back':
+            self.leave_settings()
+            return
+        if action in ('next', 'right'):
+            self._step_screen(+1)
+        elif action in ('prev', 'left'):
+            self._step_screen(-1)
+        elif action in ('select', 'settings'):
+            self.open_settings()
+        elif action == 'home':
+            self.leave_settings()
+            self.current_screen = 0
+        elif action == 'back':
+            self.current_screen = 0              # back on the dash = first screen
+        elif action == 'goto':
+            if extra.get('index', 0) < len(self.active_screens):
+                self.leave_settings()
+                self.current_screen = extra['index']
 
     def handle_events(self):
-        # ── Poll physical button (GPIO) ──
+        # Legacy single button on GPIO16 (optional): cycle screens
         if self.btn_available:
             state = self.GPIO.input(self.btn_pin)  # LOW = pressed
             now_ms = int(time.time() * 1000)
             if state == False and self.btn_last_state == True:
-                # Falling edge — button just pressed
                 if now_ms - self.btn_last_press > self.btn_debounce_ms:
                     self.btn_last_press = now_ms
-                    self.current_screen = (self.current_screen + 1) % len(self.active_screens)
+                    post('next')
             self.btn_last_state = state
 
         touch_on = config.get('screen', 'touch_enabled')
@@ -2139,45 +2418,71 @@ class RaceDashApp:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
-                continue
+            elif event.type == ACTION_EVENT:
+                self._on_action(event.action, {'index': getattr(event, 'index', 0)})
+            elif event.type == pygame.KEYDOWN:
+                action, extra = key_action(event)
+                if action:
+                    self._on_action(action, extra)
+            elif event.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP,
+                                pygame.MOUSEMOTION, pygame.MOUSEWHEEL):
+                if touch_on:
+                    self._on_touch(event)
 
-            # Skip all mouse/touch events when touchscreen is disabled
-            # (keyboard and GPIO button still work)
-            if not touch_on and event.type in (
-                    pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP,
-                    pygame.MOUSEMOTION, pygame.MOUSEWHEEL):
-                continue
+        # Touch hold on a dash screen opens settings (touch-only drivers need a way in)
+        if (self.touch_start is not None and not self.in_settings and not self.touch_hold_fired
+                and time.time() - self.touch_start[2] >= self.hold_s):
+            self.touch_hold_fired = True
+            self.open_settings()
 
-            # Settings screen consumes its own events
-            if isinstance(self.active_screens[self.current_screen], SettingsScreen):
-                if self.settings_screen.handle_event(event):
-                    continue
+    def _on_touch(self, event):
+        if event.type == pygame.MOUSEWHEEL:
+            if self.in_settings:
+                self.settings_screen.handle_action('prev' if event.y > 0 else 'next')
+            return
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button != 1:
+            return
+        pos = self._to_canvas(event.pos)
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            self.show_help = False
+            self.touch_start = (pos[0], pos[1], time.time())
+            self.touch_hold_fired = False
+            if self.in_settings:
+                self.settings_screen.handle_touch('down', pos)
+        elif event.type == pygame.MOUSEMOTION:
+            if self.touch_start is not None:
+                if abs(pos[0] - self.touch_start[0]) > 15 or abs(pos[1] - self.touch_start[1]) > 15:
+                    self.touch_start = (self.touch_start[0], self.touch_start[1], float('inf'))
+                if self.in_settings and event.buttons and event.buttons[0]:
+                    self.settings_screen.handle_touch('drag', pos)
+        elif event.type == pygame.MOUSEBUTTONUP and self.touch_start is not None:
+            x0, y0, _ = self.touch_start
+            self.touch_start = None
+            if self.touch_hold_fired:
+                return
+            if self.in_settings:
+                self.settings_screen.handle_touch('up', pos)
+                return
+            dx, dy = pos[0] - x0, abs(pos[1] - y0)
+            if abs(dx) > self.swipe_threshold and dy < 100:
+                self._step_screen(+1 if dx < 0 else -1)
 
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    self.running = False
-                elif event.key in (pygame.K_RIGHT, pygame.K_SPACE):
-                    self.current_screen = (self.current_screen + 1) % len(self.active_screens)
-                elif event.key == pygame.K_LEFT:
-                    self.current_screen = (self.current_screen - 1) % len(self.active_screens)
-                elif event.key == pygame.K_s:
-                    self.current_screen = len(self.active_screens) - 1
-
-            elif event.type == pygame.MOUSEBUTTONDOWN:
-                self.touch_start_x = event.pos[0]
-                self.touch_start_y = event.pos[1]
-
-            elif event.type == pygame.MOUSEBUTTONUP:
-                if self.touch_start_x is not None:
-                    dx = event.pos[0] - self.touch_start_x
-                    dy = abs(event.pos[1] - self.touch_start_y)
-                    if abs(dx) > self.swipe_threshold and dy < 100:
-                        if dx < 0:
-                            self.current_screen = (self.current_screen + 1) % len(self.active_screens)
-                        else:
-                            self.current_screen = (self.current_screen - 1) % len(self.active_screens)
-                    self.touch_start_x = None
-                    self.touch_start_y = None
+    # ── main loop ───────────────────────────────────────────────────
+    def _draw_help(self, surface):
+        W, H = surface.get_size()
+        shade = pygame.Surface((W, H), pygame.SRCALPHA)
+        shade.fill((0, 0, 0, 200))
+        surface.blit(shade, (0, 0))
+        bw, bh = 640, 62 + 38 * len(KEY_HELP)
+        bx, by = (W - bw) // 2, (H - bh) // 2
+        draw_rounded_rect(surface, (bx, by, bw, bh), config.color('panel'), radius=12)
+        draw_text(surface, self.fonts, 'CONTROLS', bx + 24, by + 16, size=22, bold=True,
+                  color=config.color('text'))
+        for i, (keys, what) in enumerate(KEY_HELP):
+            y = by + 58 + i * 38
+            draw_text(surface, self.fonts, keys, bx + 24, y, size=17, bold=True,
+                      color=config.color('accent'))
+            draw_text(surface, self.fonts, what, bx + 270, y, size=17, color=config.color('text'))
 
     def run(self):
         while self.running:
@@ -2190,11 +2495,16 @@ class RaceDashApp:
                     screen.update(data)
 
             total = len(self.active_screens)
-            self.active_screens[self.current_screen].draw(
-                self.screen, data, self.fonts,
-                page_idx=self.current_screen, page_total=total)
+            if self.in_settings:
+                self.settings_screen.draw(self.canvas, data, self.fonts, page_idx=0, page_total=1)
+            else:
+                self.active_screens[self.current_screen].draw(
+                    self.canvas, data, self.fonts,
+                    page_idx=self.current_screen, page_total=total)
+            if self.show_help:
+                self._draw_help(self.canvas)
 
-            pygame.display.flip()
+            self._present()
             self.clock.tick(config.get('screen', 'fps'))
         self.shutdown()
 
@@ -2202,6 +2512,8 @@ class RaceDashApp:
         print("Shutting down...")
         self.can_thread.stop()
         self.can_thread.join(timeout=0.5)
+        if self.knob is not None:
+            self.knob.close()
         self.settings_screen.updater.cleanup()
         if self.btn_available:
             self.GPIO.cleanup()
