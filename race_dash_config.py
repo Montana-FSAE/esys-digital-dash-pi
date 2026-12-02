@@ -122,8 +122,10 @@ DEFAULT_CONFIG = {
         'imagery': 'usgs',         # 'usgs' (public domain, US) or 'esri' (global, sharper)
         'online': True,            # False = cached tiles only, never touch the network
         'orientation': 'north',    # 'north' = north up, 'heading' = direction of travel up
+        'zoom': 'auto',            # 'auto' = fit the lap around the car, or a fixed level 14-19
+                                   #   (17 is about 1 m per pixel; each step halves/doubles it)
         'cache_dir': 'map_tiles',  # relative to this folder
-        'max_zoom': 18,
+        'max_zoom': 18,            # closest the auto zoom goes
     },
 
     # ── Enabled Screens ──────────────────────────────────────
@@ -328,6 +330,7 @@ SETTINGS_PAGES = {
     'Map': [
         ('map',      'enabled',     'GPS Map',         'bool', 0, 0, 0),
         ('map',      'orientation', 'Map Up',          'choice', 0, 0, 0),
+        ('map',      'zoom',        'Map Zoom',        'choice', 0, 0, 0),
         ('map',      'imagery',     'Imagery',         'choice', 0, 0, 0),
         ('map',      'online',      'Download Tiles',  'bool', 0, 0, 0),
     ],
@@ -347,6 +350,7 @@ SETTING_CHOICES = {
     ('data', 'protocol'):     ['daq_v2', 'csv'],
     ('map', 'imagery'):       ['usgs', 'esri'],
     ('map', 'orientation'):   ['north', 'heading'],
+    ('map', 'zoom'):          ['auto', 14, 15, 16, 17, 18, 19],
     ('driver', 'name'):       ['Default', 'Driver 1', 'Driver 2', 'Driver 3'],
     ('driver', 'event'):      ['Endurance', 'Autocross', 'Skidpad', 'Acceleration', 'Practice'],
 }

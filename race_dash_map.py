@@ -208,6 +208,11 @@ class TileCache:
         self._jobs.put((key, self.layers, self.online))
         return None
 
+    def poll(self):
+        """Collect tiles the worker has finished (bumps version). Call once per frame: a cached
+        map image is only rebuilt when version changes, and get() is not called in between."""
+        self._drain()
+
     def _drain(self):
         while True:
             try:

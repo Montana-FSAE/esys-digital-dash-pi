@@ -646,25 +646,31 @@ class GPSScreen:
             buf.blit(self._shade, (0, 0))
         return (buf if drawn else None), missing
 
-    def _view(self, lat, lon, trail_list, heading_up, max_zoom, inner):
-        """Shown zoom (eased, fractional) and map angle (stepped) for this frame."""
+    def _view(self, lat, lon, trail_list, heading_up, max_zoom, inner, fixed_zoom=None):
+        """Shown zoom (eased, fractional) and map angle (stepped) for this frame.
+        fixed_zoom: a constant level from Settings > Map > Map Zoom, or None to fit the trail."""
         now = time.monotonic()
         dt = min(0.25, now - self._view_t) if self._view_t else 0.0
         self._view_t = now
 
-        c_x0, c_y0 = world_px(lat, lon, 0)
-        pts = trail_list + ([self.start_pos] if self.start_pos is not None else [])
-        reach = 0.0
-        for la, lo in pts:
-            wx, wy = world_px(la, lo, 0)
-            dx, dy = abs(wx - c_x0), abs(wy - c_y0)
-            # rotating map: any direction can face any edge, so use the true distance
-            reach = max(reach, math.hypot(dx, dy) if heading_up else max(dx * inner.h / inner.w, dy))
-        half = inner.h / 2 - 24
-        want = math.log2(half / reach) if reach > 1e-12 else 17.0
-        want = max(2.0, min(want, float(max_zoom)))
-        if self._zoom_target is None or abs(want - self._zoom_target) > self.ZOOM_STEP:
-            self._zoom_target = min(float(max_zoom), round(want / self.ZOOM_STEP) * self.ZOOM_STEP)
+        if fixed_zoom is not None:
+            # Constant zoom: ease to it (only moves when the setting is changed)
+            self._zoom_target = max(2.0, min(float(fixed_zoom), 19.0))   # max_zoom is for auto only
+        else:
+            # Auto: fit the farthest trail point from the car inside the panel
+            c_x0, c_y0 = world_px(lat, lon, 0)
+            pts = trail_list + ([self.start_pos] if self.start_pos is not None else [])
+            reach = 0.0
+            for la, lo in pts:
+                wx, wy = world_px(la, lo, 0)
+                dx, dy = abs(wx - c_x0), abs(wy - c_y0)
+                # rotating map: any direction can face any edge, so use the true distance
+                reach = max(reach, math.hypot(dx, dy) if heading_up else max(dx * inner.h / inner.w, dy))
+            half = inner.h / 2 - 24
+            want = math.log2(half / reach) if reach > 1e-12 else 17.0
+            want = max(2.0, min(want, float(max_zoom)))
+            if self._zoom_target is None or abs(want - self._zoom_target) > self.ZOOM_STEP:
+                self._zoom_target = min(float(max_zoom), round(want / self.ZOOM_STEP) * self.ZOOM_STEP)
         if self._zoom is None:
             self._zoom = self._zoom_target
         else:
@@ -702,7 +708,13 @@ class GPSScreen:
             return
 
         inner = pygame.Rect(map_x + 1, map_y + 1, map_w - 2, map_h - 2)
-        zoom, angle = self._view(lat, lon, trail_list, heading_up, max_zoom, inner)
+        zoom_cfg = mc.get('zoom', 'auto')
+        fixed = None if str(zoom_cfg).lower() == 'auto' else zoom_cfg
+        try:
+            fixed = None if fixed is None else float(fixed)
+        except (TypeError, ValueError):
+            fixed = None
+        zoom, angle = self._view(lat, lon, trail_list, heading_up, max_zoom, inner, fixed)
         z = int(math.floor(zoom + 1e-9))
         s = 2.0 ** (zoom - z)                       # 1 <= s < 2: scale of z tiles on screen
         car = world_px(lat, lon, z)
@@ -714,6 +726,7 @@ class GPSScreen:
         missing = 0
         c = None
         if tiles is not None:
+            tiles.poll()
             need_px = math.hypot(inner.w, inner.h) + 2 * self.MAP_MARGIN   # covers any rotation
             c = self._map_cache
 
