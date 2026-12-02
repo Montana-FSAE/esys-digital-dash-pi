@@ -557,7 +557,13 @@ class GPSScreen:
         self.last_lon = 0.0
         self.tiles = None                 # TileCache, made on first draw (needs config)
         self._shade = None
-        self._rot_buf = None              # square scratch surface for the heading-up map
+        self._base_buf = None             # north-up tiles around the cache anchor
+        self._map_cache = None            # turned/scaled map image and what it was built for
+        self.map_rebuilds = 0
+        self._zoom = None                 # shown zoom (eases toward _zoom_target)
+        self._zoom_target = None
+        self._angle = 0.0                 # shown map rotation, degrees CCW
+        self._view_t = 0.0
         self.heading = None               # course over ground, degrees from north
         self._hdg_anchor = None
 
@@ -610,65 +616,77 @@ class GPSScreen:
             self.tiles.configure(imagery, online)
         return self.tiles
 
-    def _draw_layer(self, target, tiles, zoom, c_wx, c_wy, area, trail_list):
-        """Tiles, shade, trail and start marker on target, with world point (c_wx, c_wy) at
-        the centre of area. Returns (map_drawn, tiles_missing)."""
-        org_x = c_wx - area.centerx
-        org_y = c_wy - area.centery
+    MAP_MARGIN = 70           # px of slack around the panel in the cached map image
+    ZOOM_STEP = 0.25          # target zoom moves in these steps (hysteresis), then eases there
+    ZOOM_EASE = 2.5           # 1/s: how fast the shown zoom closes on the target
+    TURN_STEP = 3.0           # degrees the heading must change before the map image is turned again
 
-        def to_px(la, lo):
-            wx, wy = world_px(la, lo, zoom)
-            return int(wx - org_x), int(wy - org_y)
+    def _build_base(self, tiles, z, anchor, side):
+        """North-up tiles + shade at whole zoom z, anchor (world px at z) at the centre.
+        Returns (surface, tiles_missing)."""
+        buf = self._base_buf
+        if buf is None or buf.get_width() != side:
+            buf = self._base_buf = pygame.Surface((side, side))
+        buf.fill(config.color('panel'))
+        org_x = anchor[0] - side / 2
+        org_y = anchor[1] - side / 2
+        drawn = missing = 0
+        for ty in range(int(math.floor(org_y / TILE)), int(math.floor((org_y + side) / TILE)) + 1):
+            for tx in range(int(math.floor(org_x / TILE)), int(math.floor((org_x + side) / TILE)) + 1):
+                img = tiles.get(z, tx, ty)
+                if img is None:
+                    missing += 1
+                    continue
+                buf.blit(img, (int(round(tx * TILE - org_x)), int(round(ty * TILE - org_y))))
+                drawn += 1
+        if drawn:
+            if self._shade is None or self._shade.get_width() != side:
+                self._shade = pygame.Surface((side, side), pygame.SRCALPHA)
+                self._shade.fill((0, 0, 0, 80))
+            buf.blit(self._shade, (0, 0))
+        return (buf if drawn else None), missing
 
-        on_map = False
-        missing = 0
-        if tiles is not None:
-            z = int(zoom)
-            for ty in range(int(math.floor((org_y + area.top) / TILE)),
-                            int(math.floor((org_y + area.bottom) / TILE)) + 1):
-                for tx in range(int(math.floor((org_x + area.left) / TILE)),
-                                int(math.floor((org_x + area.right) / TILE)) + 1):
-                    img = tiles.get(z, tx, ty)
-                    if img is None:
-                        missing += 1
-                        continue
-                    target.blit(img, (int(tx * TILE - org_x), int(ty * TILE - org_y)))
-                    on_map = True
-            if on_map:
-                # Dim the imagery so the trail and markers stay the brightest thing on screen
-                if self._shade is None or self._shade.get_size() != area.size:
-                    self._shade = pygame.Surface(area.size, pygame.SRCALPHA)
-                    self._shade.fill((0, 0, 0, 80))
-                target.blit(self._shade, area.topleft)
+    def _view(self, lat, lon, trail_list, heading_up, max_zoom, inner):
+        """Shown zoom (eased, fractional) and map angle (stepped) for this frame."""
+        now = time.monotonic()
+        dt = min(0.25, now - self._view_t) if self._view_t else 0.0
+        self._view_t = now
 
-        # Trail, dim to bright; dark under-stroke when it sits on imagery
-        n = len(trail_list)
-        pts_px = [to_px(la, lo) for la, lo in trail_list]
-        for i in range(1, n):
-            t = i / n
-            thickness = 1 if t < 0.5 else 2
-            if on_map:
-                pygame.draw.line(target, (0, 0, 0), pts_px[i - 1], pts_px[i], thickness + 2)
-                color = (int(80 + 100 * t), int(160 + 70 * t), 255)
-            else:
-                color = (int(20 + 40 * t), int(40 + 120 * t), int(80 + 175 * t))
-            pygame.draw.line(target, color, pts_px[i - 1], pts_px[i], thickness)
+        c_x0, c_y0 = world_px(lat, lon, 0)
+        pts = trail_list + ([self.start_pos] if self.start_pos is not None else [])
+        reach = 0.0
+        for la, lo in pts:
+            wx, wy = world_px(la, lo, 0)
+            dx, dy = abs(wx - c_x0), abs(wy - c_y0)
+            # rotating map: any direction can face any edge, so use the true distance
+            reach = max(reach, math.hypot(dx, dy) if heading_up else max(dx * inner.h / inner.w, dy))
+        half = inner.h / 2 - 24
+        want = math.log2(half / reach) if reach > 1e-12 else 17.0
+        want = max(2.0, min(want, float(max_zoom)))
+        if self._zoom_target is None or abs(want - self._zoom_target) > self.ZOOM_STEP:
+            self._zoom_target = min(float(max_zoom), round(want / self.ZOOM_STEP) * self.ZOOM_STEP)
+        if self._zoom is None:
+            self._zoom = self._zoom_target
+        else:
+            self._zoom += (self._zoom_target - self._zoom) * min(1.0, dt * self.ZOOM_EASE)
+            if abs(self._zoom_target - self._zoom) < 0.005:
+                self._zoom = self._zoom_target
 
-        if self.start_pos is not None:
-            sx, sy = to_px(self.start_pos[0], self.start_pos[1])
-            if on_map:
-                pygame.draw.circle(target, (0, 0, 0), (sx, sy), 6)
-            pygame.draw.circle(target, config.color('best_green'), (sx, sy), 4)
-        return on_map, missing
+        target_angle = (self.heading or 0.0) if heading_up else 0.0
+        diff = (target_angle - self._angle + 540.0) % 360.0 - 180.0
+        if abs(diff) >= self.TURN_STEP or (not heading_up and self._angle != 0.0):
+            self._angle = target_angle % 360.0
+        return self._zoom, self._angle
 
     def _draw_map(self, surface, fonts, lat, lon, rect):
         """Map panel centred on the car: hybrid satellite/streets tiles (when on), GPS trail,
         start marker and a car arrow. Orientation per config map.orientation: 'north' keeps
         north up, 'heading' turns the map so the direction of travel is up.
 
-        Everything is drawn in Web Mercator so the trail sits on the tiles. With tiles the zoom
-        is a whole number (tiles are never rescaled per frame); the zoom fits the trail around
-        the car, so the whole lap stays on screen."""
+        The tiles are drawn once, north-up at a whole zoom, around an anchor point; the turned
+        and scaled copy of that is cached and only rebuilt when the map turns TURN_STEP degrees,
+        the zoom moves, the car nears the edge of the image, or new tiles come in. Each frame
+        just shifts the cached image and draws the trail lines on top."""
         map_x, map_y, map_w, map_h = rect
         tiles = self._tile_cache()
         mc = config.get('map')
@@ -683,50 +701,94 @@ class GPSScreen:
                       size=16, color=config.color('text_dim'), anchor='center')
             return
 
-        # Zoom: fit the farthest trail point from the car inside the panel (minus a margin)
-        c_x0, c_y0 = world_px(lat, lon, 0)
-        pts = trail_list + ([self.start_pos] if self.start_pos is not None else [])
-        reach = 0.0
-        for la, lo in pts:
-            wx, wy = world_px(la, lo, 0)
-            dx, dy = abs(wx - c_x0), abs(wy - c_y0)
-            # rotating map: any direction can face any edge, so use the true distance
-            reach = max(reach, math.hypot(dx, dy) if heading_up else max(dx * map_h / map_w, dy))
-        half = (map_h / 2) - 24
-        zoom = math.log2(half / reach) if reach > 1e-12 else float(min(17, max_zoom))
-        zoom = max(2.0, min(zoom, float(max_zoom)))
-        if tiles is not None:
-            zoom = float(math.floor(zoom))
-        scale = 2.0 ** zoom
-        c_wx, c_wy = c_x0 * scale, c_y0 * scale
-
         inner = pygame.Rect(map_x + 1, map_y + 1, map_w - 2, map_h - 2)
-        old_clip = surface.get_clip()
-        heading = self.heading if (heading_up and self.heading is not None) else 0.0
+        zoom, angle = self._view(lat, lon, trail_list, heading_up, max_zoom, inner)
+        z = int(math.floor(zoom + 1e-9))
+        s = 2.0 ** (zoom - z)                       # 1 <= s < 2: scale of z tiles on screen
+        car = world_px(lat, lon, z)
+        cx, cy = inner.center
 
-        if heading_up:
-            # Draw north-up on a square big enough for any rotation, then turn it
-            side = int(math.ceil(math.hypot(inner.w, inner.h))) + 2
-            if self._rot_buf is None or self._rot_buf.get_width() != side:
-                self._rot_buf = pygame.Surface((side, side))
-            buf = self._rot_buf
-            buf.fill(config.color('panel'))
-            on_map, missing = self._draw_layer(buf, tiles, zoom, c_wx, c_wy, buf.get_rect(), trail_list)
-            turned = pygame.transform.rotate(buf, heading)   # CCW by heading: travel points up
-            surface.set_clip(inner)
-            surface.blit(turned, turned.get_rect(center=inner.center))
-        else:
-            surface.set_clip(inner)
-            on_map, missing = self._draw_layer(surface, tiles, zoom, c_wx, c_wy, inner, trail_list)
+        old_clip = surface.get_clip()
+        surface.set_clip(inner)
+        on_map = False
+        missing = 0
+        c = None
+        if tiles is not None:
+            need_px = math.hypot(inner.w, inner.h) + 2 * self.MAP_MARGIN   # covers any rotation
+            c = self._map_cache
+
+            def off_px():
+                return math.hypot((c['anchor'][0] - car[0]) * s, (c['anchor'][1] - car[1]) * s)
+
+            if (c is None or c['z'] != z or c['imagery'] != tiles.imagery
+                    or c['side'] * s < need_px - 2 * self.MAP_MARGIN * 0.2
+                    or off_px() > self.MAP_MARGIN * 0.8
+                    or (c['missing'] and tiles.version != c['version']
+                        and time.monotonic() - c['t'] > 0.25)):
+                # 1. north-up tiles at whole zoom z, only as big as the screen needs at this scale
+                side = int(math.ceil(need_px / s)) + 2
+                base, n_missing = self._build_base(tiles, z, car, side)
+                c = self._map_cache = {'z': z, 'imagery': tiles.imagery, 'version': tiles.version,
+                                       'missing': n_missing, 't': time.monotonic(), 'anchor': car,
+                                       'side': side, 'base': base, 's': None, 'scaled': None,
+                                       'angle': None, 'img': None}
+            if c['s'] is None or abs(s / c['s'] - 1.0) > 0.02:
+                # 2. smooth-scale once per 2 % of zoom (the shown zoom snaps to c['s'])
+                b = c['base']
+                if b is None or s == 1.0:
+                    c['scaled'] = b
+                else:
+                    c['scaled'] = pygame.transform.smoothscale(
+                        b, (int(round(c['side'] * s)), int(round(c['side'] * s))))
+                c['s'] = s
+                c['angle'] = None
+            if c['angle'] != angle:
+                # 3. turn (cheap nearest-pixel rotate of the already-scaled image)
+                sc = c['scaled']
+                c['img'] = sc if (sc is None or angle == 0.0) else pygame.transform.rotate(sc, angle)
+                c['angle'] = angle
+                self.map_rebuilds += 1
+            s = c['s']
+            missing = c['missing']
+
+        ca, sa = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+
+        def to_screen(wx, wy):
+            """World px at zoom z -> screen, around the car (pygame rotate is CCW, y down)."""
+            dx, dy = (wx - car[0]) * s, (wy - car[1]) * s
+            return cx + dx * ca + dy * sa, cy - dx * sa + dy * ca
+
+        if c is not None and c['img'] is not None:
+            ax, ay = to_screen(*c['anchor'])
+            surface.blit(c['img'], c['img'].get_rect(center=(int(round(ax)), int(round(ay)))))
+            on_map = True
+
+        # Trail, dim to bright; dark under-stroke when it sits on imagery
+        n = len(trail_list)
+        pts_px = [to_screen(*world_px(la, lo, z)) for la, lo in trail_list]
+        for i in range(1, n):
+            t = i / n
+            thickness = 1 if t < 0.5 else 2
+            if on_map:
+                pygame.draw.line(surface, (0, 0, 0), pts_px[i - 1], pts_px[i], thickness + 2)
+                color = (int(80 + 100 * t), int(160 + 70 * t), 255)
+            else:
+                color = (int(20 + 40 * t), int(40 + 120 * t), int(80 + 175 * t))
+            pygame.draw.line(surface, color, pts_px[i - 1], pts_px[i], thickness)
+
+        if self.start_pos is not None:
+            sx, sy = to_screen(*world_px(self.start_pos[0], self.start_pos[1], z))
+            if on_map:
+                pygame.draw.circle(surface, (0, 0, 0), (int(sx), int(sy)), 6)
+            pygame.draw.circle(surface, config.color('best_green'), (int(sx), int(sy)), 4)
 
         # Car: arrow along the direction of travel (dot until there is a heading)
-        cx, cy = inner.center
         if self.heading is None:
             pygame.draw.circle(surface, (0, 60, 130), (cx, cy), 10)
             pygame.draw.circle(surface, (0, 150, 255), (cx, cy), 6)
             pygame.draw.circle(surface, (200, 230, 255), (cx, cy), 3)
         else:
-            a = math.radians(self.heading - heading)     # screen angle, clockwise from up
+            a = math.radians(self.heading - angle)       # screen angle, clockwise from up
             def pt(r, da):
                 return (cx + r * math.sin(a + da), cy - r * math.cos(a + da))
             arrow = [pt(13, 0.0), pt(10, math.radians(140)), pt(4, math.pi), pt(10, math.radians(-140))]
@@ -740,9 +802,9 @@ class GPSScreen:
                          (map_x, map_y, map_w, map_h), 1, border_radius=8)
 
         # Compass: N arrow in the top-right corner, turned with the map
-        nx, ny = map_x + map_w - 22, map_y + 24
+        nx, ny = map_x + map_w - 30, map_y + 30
         label = config.color('text') if on_map else config.color('text_dim')
-        b = math.radians(-heading)
+        b = math.radians(-angle)
         tip = (nx + 11 * math.sin(b), ny - 11 * math.cos(b))
         tail = (nx - 7 * math.sin(b), ny + 7 * math.cos(b))
         pygame.draw.line(surface, label, tail, tip, 2)
@@ -757,7 +819,7 @@ class GPSScreen:
                 state = "MAP OFFLINE" if (tiles.offline() or not tiles.online) else "MAP LOADING"
                 draw_text(surface, fonts, state, map_x + 8, map_y + 8,
                           size=11, color=config.color('text_dim'))
-        if len(trail_list) < 2:
+        if n < 2:
             draw_text(surface, fonts, "BUILDING TRAIL...", map_x + map_w // 2, map_y + 16,
                       size=12, color=config.color('text'), anchor='center')
 

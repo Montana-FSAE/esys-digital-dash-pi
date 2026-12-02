@@ -169,6 +169,7 @@ class TileCache:
         self._failed = {}                           # key -> time of last failure
         self._empty = set()                         # no imagery there at all
         self.last_error_t = 0.0
+        self.version = 0                            # bumps whenever a tile becomes ready
         threading.Thread(target=self._worker, daemon=True, name='map-tiles').start()
 
     def configure(self, imagery, online):
@@ -176,6 +177,7 @@ class TileCache:
             self.imagery = imagery
             self.layers = layers_for(imagery)
             self._mem.clear()
+            self.version += 1
             self._failed.clear()
             self._empty.clear()
         self.online = online
@@ -224,6 +226,7 @@ class TileCache:
                 if pygame.display.get_surface() is not None:
                     surf = surf.convert_alpha()
                 self._mem[key] = surf
+                self.version += 1
                 while len(self._mem) > self.MEM_TILES:
                     self._mem.popitem(last=False)
 
